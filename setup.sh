@@ -71,6 +71,12 @@ fi
 
 rm composer-setup.php
 
+# Install Node.js
+echo "==================== INSTALLING NODE.JS ===================="
+curl -fsSL https://deb.nodesource.com/setup_14.x | bash -
+apt-get install -y nodejs
+npm install -g npm
+
 # Install supervisor
 apt-get install -y supervisor
 mkdir -p /var/log/supervisor
