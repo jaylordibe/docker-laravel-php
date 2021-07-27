@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -e
 
 # Push to docker repository
 docker tag docker-laravel-php_laravel-php:latest jaylordibe/laravel-php:latest

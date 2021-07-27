@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -e
 
 # Set variables
 echo "==================== SETTING VARIABLES ===================="
