@@ -8,4 +8,4 @@ docker push jaylordibe/laravel-php:8.1
 # Push to github repository
 git add .
 git commit -m "Updated docker image"
-git push origin main
+git push
