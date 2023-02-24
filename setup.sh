@@ -3,7 +3,7 @@ set -e
 
 # Set variables
 echo "==================== SETTING VARIABLES ===================="
-export PHP_VERSION=8.0
+export PHP_VERSION=8.1
 
 # Update package index
 echo "==================== UPDATING PACKAGE INDEX ===================="
