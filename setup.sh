@@ -18,6 +18,7 @@ apt-get install -y \
     ca-certificates \
     apt-transport-https \
     software-properties-common \
+    libxrender1 \
     wget \
     curl \
     zip \
