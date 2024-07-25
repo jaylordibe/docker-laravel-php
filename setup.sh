@@ -3,7 +3,7 @@ set -e
 
 # Set variables
 echo "==================== SETTING VARIABLES ===================="
-export PHP_VERSION=8.2
+export PHP_VERSION=8.3
 
 # Update package index
 echo "==================== UPDATING PACKAGE INDEX ===================="
@@ -75,7 +75,7 @@ rm composer-setup.php
 
 # Install Node.js
 echo "==================== INSTALLING NODE.JS ===================="
-curl -fsSL https://deb.nodesource.com/setup_14.x | bash -
+curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
 apt-get install -y nodejs
 npm install -g npm
 
