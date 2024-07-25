@@ -2,8 +2,8 @@
 set -e
 
 # Push to docker repository
-docker tag docker-laravel-php-laravel-php jaylordibe/laravel-php:latest
-docker push jaylordibe/laravel-php:latest
+docker tag docker-laravel-php-laravel-php jaylordibe/laravel-php:8.3
+docker push jaylordibe/laravel-php:8.3
 
 # Push to github repository
 git add .
