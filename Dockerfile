@@ -11,6 +11,7 @@ RUN cd / && \
     ./setup.sh && \
     rm -rf /setup.sh
 
+COPY conf/nginx/nginx.conf /etc/nginx/nginx.conf
 COPY conf/nginx/sites-enabled/default /etc/nginx/sites-enabled/default
 COPY conf/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
