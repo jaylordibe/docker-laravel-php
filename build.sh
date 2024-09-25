@@ -3,7 +3,7 @@ set -e
 
 # Build and push to the docker repository
 docker buildx create --use
-docker buildx build --platform linux/amd64,linux/arm64 -t jaylordibe/laravel-php:latest --push .
+docker buildx build --platform linux/amd64,linux/arm64 -t jaylordibe/laravel-php:8.3 --push .
 
 # Push to the github repository
 git add .
