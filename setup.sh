@@ -29,6 +29,7 @@ apt-get install -y \
 echo "==================== INSTALLING NGINX ===================="
 apt-get update
 apt-get install -y nginx
+openssl dhparam -out /etc/nginx/dhparam.pem 2048
 
 # Install php and required extensions
 echo "==================== INSTALLING PHP AND REQUIRED EXTENSIONS ===================="
