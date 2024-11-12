@@ -1,5 +1,4 @@
-#FROM ubuntu:latest
-FROM ubuntu:22.04
+FROM ubuntu:latest
 
 # Copy setup script
 COPY setup.sh /setup.sh
