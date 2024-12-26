@@ -1,4 +1,4 @@
-FROM ubuntu:latest
+FROM ubuntu:24.04
 
 # Copy setup script
 COPY setup.sh /setup.sh
