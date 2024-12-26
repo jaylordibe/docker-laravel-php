@@ -1,5 +1,5 @@
-# Use the official Ubuntu 24.04 base image
-FROM ubuntu:24.04
+# Use the official Ubuntu latest base image
+FROM ubuntu:latest
 
 # Set environment variables
 ENV DEBIAN_FRONTEND=noninteractive \
