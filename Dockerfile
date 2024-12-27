@@ -85,6 +85,10 @@ COPY conf/nginx/sites-enabled/default /etc/nginx/sites-enabled/default
 COPY conf/php/custom-php.ini /etc/php/${PHP_VERSION}/fpm/conf.d/
 COPY conf/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
+# Copy the wait script into the image
+COPY wait-for-dependencies.sh /usr/local/bin/wait-for-dependencies.sh
+RUN chmod +x /usr/local/bin/wait-for-dependencies.sh
+
 # Clean up temporary files
 RUN rm -rf /var/tmp/* /tmp/*
 
