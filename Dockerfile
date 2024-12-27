@@ -6,19 +6,21 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PHP_VERSION=8.3
 
 # Update package index and install common software
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    lsb-release \
-    ca-certificates \
-    apt-transport-https \
-    software-properties-common \
-    libxrender1 \
-    wget \
-    curl \
-    zip \
-    unzip \
-    git \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    apt-get install -y --fix-missing \
+        build-essential \
+        lsb-release \
+        ca-certificates \
+        apt-transport-https \
+        software-properties-common \
+        libxrender1 \
+        wget \
+        curl \
+        zip \
+        unzip \
+        git && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
 
 # Install nginx
 RUN apt-get update && apt-get install -y nginx \
@@ -26,7 +28,7 @@ RUN apt-get update && apt-get install -y nginx \
     && rm -rf /var/lib/apt/lists/*
 
 # Install PHP and required extensions
-RUN add-apt-repository ppa:ondrej/php && apt-get update && apt-get install -y \
+RUN add-apt-repository ppa:ondrej/php && apt-get update && apt-get install -y --fix-missing \
     php${PHP_VERSION} \
     php${PHP_VERSION}-dev \
     php${PHP_VERSION}-common \
@@ -87,8 +89,8 @@ COPY conf/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 RUN rm -rf /var/tmp/* /tmp/*
 
 # Copy entrypoint script
-COPY docker-entrypoint.sh /docker-entrypoint.sh
-RUN chmod +x /docker-entrypoint.sh
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
 
 # Set entrypoint
-ENTRYPOINT ["/docker-entrypoint.sh"]
+ENTRYPOINT ["/entrypoint.sh"]
