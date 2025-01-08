@@ -30,11 +30,11 @@ RUN apt-get update && apt-get install -y nginx \
 # Install PHP and required extensions
 RUN add-apt-repository ppa:ondrej/php && apt-get update && apt-get install -y --fix-missing \
     php${PHP_VERSION} \
-    php${PHP_VERSION}-dev \
+    php${PHP_VERSION}-cli \
     php${PHP_VERSION}-common \
     php${PHP_VERSION}-opcache \
-    php${PHP_VERSION}-cli \
     php${PHP_VERSION}-mysql \
+    php${PHP_VERSION}-pgsql \
     php${PHP_VERSION}-curl \
     php${PHP_VERSION}-cgi \
     php${PHP_VERSION}-mbstring \
@@ -48,6 +48,7 @@ RUN add-apt-repository ppa:ondrej/php && apt-get update && apt-get install -y --
     php${PHP_VERSION}-gmp \
     php${PHP_VERSION}-imagick \
     php${PHP_VERSION}-sqlite \
+    php${PHP_VERSION}-dev \
     php${PHP_VERSION}-fpm \
     && mkdir -p /var/run/php \
     && rm -rf /var/lib/apt/lists/*
