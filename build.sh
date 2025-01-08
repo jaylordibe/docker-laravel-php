@@ -50,8 +50,12 @@ fi
 echo "Using platform: ${PLATFORM}..."
 
 # Build and push the image
+#docker buildx build \
+#    --platform "${PLATFORM}" \
+#    -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+#    --push .
 docker buildx build \
-    --platform "${PLATFORM}" \
+    --platform linux/amd64,linux/arm64 \
     -t "${IMAGE_NAME}:${IMAGE_TAG}" \
     --push .
 
