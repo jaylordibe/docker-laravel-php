@@ -1,34 +1,29 @@
-# Use the official Ubuntu latest base image
-FROM ubuntu:latest
+# Use the official Ubuntu LTS base image
+FROM ubuntu:24.04
 
 # Set environment variables
 ENV DEBIAN_FRONTEND=noninteractive \
     PHP_VERSION=8.3
 
 # Update package index and install common software
-RUN apt-get update && \
-    apt-get install -y --fix-missing \
-        build-essential \
-        lsb-release \
-        ca-certificates \
-        apt-transport-https \
-        software-properties-common \
-        libxrender1 \
-        wget \
-        curl \
-        zip \
-        unzip \
-        git && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+RUN apt update && apt install -y --fix-missing \
+    build-essential \
+    lsb-release \
+    ca-certificates \
+    apt-transport-https \
+    software-properties-common \
+    libxrender1 \
+    wget \
+    curl \
+    zip \
+    unzip \
+    nano
 
 # Install nginx
-RUN apt-get update && apt-get install -y nginx \
-    && openssl dhparam -out /etc/nginx/dhparam.pem 2048 \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt update && apt install -y nginx && openssl dhparam -out /etc/nginx/dhparam.pem 2048
 
 # Install PHP and required extensions
-RUN add-apt-repository ppa:ondrej/php && apt-get update && apt-get install -y --fix-missing \
+RUN add-apt-repository ppa:ondrej/php && apt update && apt install -y --fix-missing \
     php${PHP_VERSION} \
     php${PHP_VERSION}-cli \
     php${PHP_VERSION}-common \
@@ -50,15 +45,13 @@ RUN add-apt-repository ppa:ondrej/php && apt-get update && apt-get install -y --
     php${PHP_VERSION}-sqlite \
     php${PHP_VERSION}-dev \
     php${PHP_VERSION}-fpm \
-    && mkdir -p /var/run/php \
-    && rm -rf /var/lib/apt/lists/*
+    && mkdir -p /var/run/php
 
 # Install Redis
-RUN apt-get update && apt-get install -y \
+RUN apt update && apt install -y \
     php-pear \
     redis-server \
-    php${PHP_VERSION}-redis \
-    && rm -rf /var/lib/apt/lists/*
+    php${PHP_VERSION}-redis
 
 # Install Composer
 RUN EXPECTED_CHECKSUM="$(wget -q -O - https://composer.github.io/installer.sig)" \
@@ -69,20 +62,16 @@ RUN EXPECTED_CHECKSUM="$(wget -q -O - https://composer.github.io/installer.sig)"
     && rm composer-setup.php
 
 # Install Node.js and Yarn
-RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y nodejs \
-    && npm install -g npm \
-    && npm install -g yarn \
-    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt install -y nodejs \
+    && corepack enable yarn
 
 # Install Supervisor
-RUN apt-get update && apt-get install -y supervisor \
-    && mkdir -p /var/log/supervisor \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt update && apt install -y supervisor && mkdir -p /var/log/supervisor
 
 # Copy configuration files
 COPY conf/nginx/nginx.conf /etc/nginx/nginx.conf
-COPY conf/nginx/sites-enabled/default /etc/nginx/sites-enabled/default
+COPY conf/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY conf/php/custom-php.ini /etc/php/${PHP_VERSION}/fpm/conf.d/
 COPY conf/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
@@ -91,7 +80,7 @@ COPY wait-for-dependencies.sh /usr/local/bin/wait-for-dependencies.sh
 RUN chmod +x /usr/local/bin/wait-for-dependencies.sh
 
 # Clean up temporary files
-RUN rm -rf /var/tmp/* /tmp/*
+RUN rm -rf /var/tmp/* /tmp/* && rm -rf /var/lib/apt/lists/* && apt clean
 
 # Copy entrypoint script
 COPY entrypoint.sh /entrypoint.sh
