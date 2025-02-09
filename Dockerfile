@@ -42,7 +42,6 @@ RUN add-apt-repository ppa:ondrej/php && apt update && apt install -y --fix-miss
     php${PHP_VERSION}-gd \
     php${PHP_VERSION}-gmp \
     php${PHP_VERSION}-imagick \
-    php${PHP_VERSION}-sqlite \
     php${PHP_VERSION}-dev \
     php${PHP_VERSION}-fpm \
     && mkdir -p /var/run/php
