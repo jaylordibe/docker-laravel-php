@@ -66,7 +66,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && corepack enable yarn
 
 # Install Supervisor
-RUN apt update && apt install -y supervisor && mkdir -p /var/log/supervisor
+RUN apt update && apt install -y supervisor && mkdir -p /var/log/supervisor && mkdir -p /var/run/supervisor && chmod 755 /var/run/supervisor
 
 # Copy configuration files
 COPY conf/nginx/nginx.conf /etc/nginx/nginx.conf
