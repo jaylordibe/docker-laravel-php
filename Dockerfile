@@ -75,8 +75,8 @@ COPY conf/php/custom-php.ini /etc/php/${PHP_VERSION}/fpm/conf.d/
 COPY conf/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
 # Copy the wait script into the image
-COPY wait-for-dependencies.sh /usr/local/bin/wait-for-dependencies.sh
-RUN chmod +x /usr/local/bin/wait-for-dependencies.sh
+COPY start-horizon-if-present.sh /usr/local/bin/start-horizon-if-present.sh
+RUN chmod +x /usr/local/bin/start-horizon-if-present.sh
 
 # Clean up temporary files
 RUN rm -rf /var/tmp/* /tmp/* && rm -rf /var/lib/apt/lists/* && apt clean
