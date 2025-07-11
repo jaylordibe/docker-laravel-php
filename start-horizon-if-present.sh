@@ -17,11 +17,11 @@ while [ ! -f /var/www/html/vendor/autoload.php ]; do
         exit 1
     fi
 
-    echo "Waiting for Laravel dependencies to be ready... ($ELAPSED seconds elapsed)"
+#    echo "Waiting for Laravel dependencies to be ready... ($ELAPSED seconds elapsed)"
     sleep 1
 
     ((ELAPSED++))
 done
 
-echo "Dependencies ready, starting Horizon..."
+#echo "Dependencies ready, starting Horizon..."
 exec php /var/www/html/artisan horizon
