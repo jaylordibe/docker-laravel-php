@@ -1,4 +1,4 @@
-# DOCKER + NGINX + LARAVEL + PHP 8.4
+# DOCKER + NGINX + LARAVEL + PHP 8.3
 
 ### PHP Upgrade Notes
 1. Update the PHP version used in the `conf/supervisor/supervisord.conf line 21`

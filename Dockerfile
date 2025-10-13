@@ -3,7 +3,7 @@ FROM ubuntu:24.04
 
 # Set environment variables
 ENV DEBIAN_FRONTEND=noninteractive \
-    PHP_VERSION=8.4
+    PHP_VERSION=8.3
 
 # Update package index and install common software
 RUN apt update && apt install -y --fix-missing \
