@@ -3,7 +3,7 @@ FROM ubuntu:24.04
 
 # Set environment variables
 ENV DEBIAN_FRONTEND=noninteractive \
-    PHP_VERSION=8.4
+    PHP_VERSION=8.5
 
 # Update package index and install common software
 RUN apt update && apt install -y --fix-missing \
@@ -27,7 +27,6 @@ RUN add-apt-repository ppa:ondrej/php && apt update && apt install -y --fix-miss
     php${PHP_VERSION} \
     php${PHP_VERSION}-cli \
     php${PHP_VERSION}-common \
-    php${PHP_VERSION}-opcache \
     php${PHP_VERSION}-mysql \
     php${PHP_VERSION}-pgsql \
     php${PHP_VERSION}-curl \

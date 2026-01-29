@@ -3,7 +3,7 @@ set -e
 
 # Define variables
 IMAGE_NAME="jaylordibe/laravel-php"
-IMAGE_TAG="8.4"
+IMAGE_TAG="8.5"
 
 # Check if a builder instance named 'multiarch-builder' exists; if not, create and use it
 if ! docker buildx inspect multiarch-builder >/dev/null 2>&1; then
