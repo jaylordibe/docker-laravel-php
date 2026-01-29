@@ -1,27 +1,41 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-if ! grep -q '"laravel/horizon"' /var/www/html/composer.json; then
-  echo "Horizon not found in composer.json, skipping Horizon execution."
-  exit 0  # Exit successfully to avoid unnecessary restarts
-fi
-
-# Set timeout to 120 seconds (2 minutes)
+APP_DIR="/var/www/html"
 TIMEOUT=120
 ELAPSED=0
 
-# Wait for vendor/autoload.php to ensure Composer dependencies are installed
-while [ ! -f /var/www/html/vendor/autoload.php ]; do
-    if [ $ELAPSED -ge $TIMEOUT ]; then
-        echo "Timeout reached: Laravel dependencies not ready after $TIMEOUT seconds. Exiting..."
-        exit 1
-    fi
+# ------------------------------------------------------------
+# 1. Ensure Laravel exists
+# ------------------------------------------------------------
+if [ ! -f "${APP_DIR}/artisan" ]; then
+  echo "artisan not found. Skipping Horizon startup."
+  exit 0
+fi
 
-#    echo "Waiting for Laravel dependencies to be ready... ($ELAPSED seconds elapsed)"
-    sleep 1
+# ------------------------------------------------------------
+# 2. Wait for Composer dependencies
+# ------------------------------------------------------------
+while [ ! -f "${APP_DIR}/vendor/autoload.php" ]; do
+  if [ "${ELAPSED}" -ge "${TIMEOUT}" ]; then
+    echo "Timeout: Laravel dependencies not ready after ${TIMEOUT} seconds."
+    exit 1
+  fi
 
-    ((ELAPSED++))
+  sleep 1
+  ELAPSED=$((ELAPSED + 1))
 done
 
-#echo "Dependencies ready, starting Horizon..."
-exec php /var/www/html/artisan horizon
+# ------------------------------------------------------------
+# 3. Check if Horizon is actually installed
+# ------------------------------------------------------------
+if [ ! -d "${APP_DIR}/vendor/laravel/horizon" ]; then
+  echo "Laravel Horizon not installed in vendor/. Skipping..."
+  exit 0
+fi
+
+# ------------------------------------------------------------
+# 4. Start Horizon
+# ------------------------------------------------------------
+echo "Starting Laravel Horizon..."
+exec php "${APP_DIR}/artisan" horizon

@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -e
 
-supervisord -c /etc/supervisor/conf.d/supervisord.conf
+exec /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf
