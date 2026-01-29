@@ -63,5 +63,5 @@ echo "Build and push completed successfully."
 
 # Push the source code to the repository
 git add .
-git commit -m "Updated docker image"
+git commit -m "Updated docker image" || true
 git push
