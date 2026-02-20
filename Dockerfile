@@ -5,15 +5,15 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl gnupg lsb-release software-properties-common \
-    zip unzip \
+    zip unzip openssl git imagemagick \
     nginx supervisor \
     && add-apt-repository ppa:ondrej/php \
     && apt-get update && apt-get install -y --no-install-recommends \
     php${PHP_VERSION} php${PHP_VERSION}-fpm php${PHP_VERSION}-cli php${PHP_VERSION}-common \
+    php${PHP_VERSION}-mysql php${PHP_VERSION}-pgsql php${PHP_VERSION}-redis \
     php${PHP_VERSION}-mbstring php${PHP_VERSION}-xml php${PHP_VERSION}-curl php${PHP_VERSION}-zip \
     php${PHP_VERSION}-intl php${PHP_VERSION}-bcmath php${PHP_VERSION}-gd php${PHP_VERSION}-gmp \
     php${PHP_VERSION}-imagick php${PHP_VERSION}-exif \
-    php${PHP_VERSION}-mysql php${PHP_VERSION}-pgsql php${PHP_VERSION}-redis \
     && mkdir -p /var/run/php /var/log/supervisor /var/run/supervisor \
     && rm -rf /var/lib/apt/lists/*
 
@@ -30,7 +30,6 @@ COPY conf/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY conf/php/custom-php.ini /etc/php/${PHP_VERSION}/fpm/conf.d/
 COPY conf/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
-# Copy the wait script into the image
 COPY start-horizon-if-present.sh /usr/local/bin/start-horizon-if-present.sh
 RUN chmod +x /usr/local/bin/start-horizon-if-present.sh
 
