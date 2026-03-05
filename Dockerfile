@@ -5,7 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl gnupg lsb-release software-properties-common \
-    zip unzip openssl git imagemagick \
+    zip unzip openssl libxrender1 imagemagick \
     nginx supervisor \
     && add-apt-repository ppa:ondrej/php \
     && apt-get update && apt-get install -y --no-install-recommends \
