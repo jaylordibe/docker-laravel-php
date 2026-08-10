@@ -3,7 +3,12 @@ set -e
 
 # Define variables
 IMAGE_NAME="jaylordibe/laravel-php"
-IMAGE_TAG="8.5"
+# Derived from the branch, not hardcoded. This repo keeps one branch per PHP version
+# and the tag is the version, so a hardcoded value meant running this script on 8.4
+# after forgetting to edit it would publish an 8.4 image onto the :8.5 tag that
+# production tracks — ungated, since this path runs no Trivy scan and no runtime
+# verification. CI (.github/workflows/build.yml) derives it the same way.
+IMAGE_TAG="$(git rev-parse --abbrev-ref HEAD)"
 
 # Check if a builder instance named 'multiarch-builder' exists; if not, create and use it
 if ! docker buildx inspect multiarch-builder >/dev/null 2>&1; then
