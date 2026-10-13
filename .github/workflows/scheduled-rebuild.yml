@@ -33,5 +33,10 @@ jobs:
     uses: jaylordibe/docker-laravel-php/.github/workflows/build.yml@8.5
     with:
       ref: '8.5'
-    # No `secrets: inherit`: build.yml needs only GITHUB_TOKEN and the `docker-hub`
-    # environment's own secrets, which its promote job resolves itself.
+    # Passed by name, not `secrets: inherit`: only these two, and a called workflow
+    # gets an environment secret only when its caller passes it (otherwise it is
+    # silently empty). The value resolves only in build.yml's promote job, the one
+    # that declares `environment: docker-hub`.
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
