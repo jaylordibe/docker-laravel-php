@@ -98,7 +98,7 @@ echo '--- no request-handling worker runs as root'
 procs="$(docker exec "$WEB" ps -eo user,args --no-headers)"
 workers="$(printf '%s\n' "$procs" | grep -E 'nginx: worker|php-fpm: pool' || true)"
 [ -n "$workers" ] || fail "no nginx or php-fpm worker found — the check below would pass vacuously"
-if printf '%s\n' "$workers" | grep -q '^root'; then
+if grep -q '^root' <<<"$workers"; then
     fail "a request-handling worker is running as root: $workers"
 fi
 
@@ -113,7 +113,10 @@ echo '--- hardening holds'
 # ImageMagick CLI binaries do not.
 [ "$(docker exec "$WEB" sh -c 'dpkg -l | grep -ci -e packagekit -e software-properties || true')" = "0" ] \
     || fail "packagekit or software-properties is installed"
-docker exec "$WEB" php -m | grep -qx imagick || fail "the imagick extension is missing"
+# Captured, not piped: `grep -q` exits at the first match, and under pipefail the
+# writer's broken pipe would fail the check at random.
+modules="$(docker exec "$WEB" php -m)" || fail "php -m failed: $modules"
+grep -qx imagick <<<"$modules" || fail "the imagick extension is missing"
 if docker exec "$WEB" sh -c 'command -v convert || command -v magick' >/dev/null 2>&1; then
     fail "an ImageMagick CLI binary is installed"
 fi
