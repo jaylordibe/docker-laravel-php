@@ -16,3 +16,9 @@ updates:
     target-branch: "8.5"
     schedule:
       interval: weekly
+    # One pull request for all action updates: each merge into 8.5 rebuilds and
+    # publishes a new digest, so one merge instead of several.
+    groups:
+      github-actions:
+        patterns:
+          - "*"
