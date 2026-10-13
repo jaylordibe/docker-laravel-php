@@ -187,6 +187,19 @@ output="$(run_bounded --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add
     || fail "a passed command failed under dropped capabilities: $output"
 [ "$output" = "uid=33(www-data) gid=33(www-data) groups=33(www-data)" ] \
     || fail "under dropped capabilities the command did not run as www-data alone: $output"
+# ...and the ownership fix still works there: a root-owned file in storage/ (as a
+# root `docker exec` leaves behind) must be www-data's by the time the command runs.
+output="$(run_bounded --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN \
+    --entrypoint sh "$IMAGE" -c '
+        mkdir -p /var/www/html/storage && touch /var/www/html/storage/root-file
+        chown www-data: /var/www/html/storage
+        exec /entrypoint.sh stat -c %U /var/www/html/storage/root-file
+    ')" || fail "the ownership probe under dropped capabilities did not complete: $output"
+[ "$output" = "www-data" ] || fail "under dropped capabilities a root-owned file in storage was not given to www-data ($output)"
+
+# Already unprivileged (`--user`): as-app has nothing to drop and runs the command as is.
+output="$(run_bounded --user 33:33 "$IMAGE" id -u)" || fail "a passed command failed under --user: $output"
+[ "$output" = "33" ] || fail "under --user 33 the command ran as uid $output"
 home="$(run_bounded "$IMAGE" sh -c 'printf %s "$HOME"')" || fail "the HOME probe did not complete: $home"
 [ "$home" = "/var/www" ] || fail "a passed command does not have www-data's HOME ($home)"
 

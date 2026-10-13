@@ -29,9 +29,9 @@ on:
       - '8.*'
   pull_request:
   workflow_dispatch:
-  # Called per-branch by scheduled-rebuild.yml. The caller's own commit supplies
-  # this file (a local `uses: ./…` is read from the commit the caller runs on), and
-  # the ref below controls which branch's Dockerfile actually gets built.
+  # Called per version branch by `main`'s scheduled-rebuild.yml, which references
+  # this file at that branch (`…/build.yml@8.5`); the ref below controls which
+  # branch's Dockerfile actually gets built.
   workflow_call:
     inputs:
       ref:
@@ -227,18 +227,11 @@ jobs:
           ignore-unfixed: true
           trivyignores: .trivyignore
 
-      # Trivy reads a filesystem; it never runs anything, so an image that cannot
-      # boot passes it cleanly. This boots it: the security model of the default web
-      # stack, and the runtime contract separate services are built on. A script
-      # rather than inline, so it runs unchanged against a local `./build.sh` result.
-      - name: Verify the image
-        env:
-          IMAGE: ${{ steps.digest.outputs.ref }}
-        run: .github/scripts/verify-image.sh "$IMAGE"
-
-      # arm64 is half of what consumers pull and needs its own scan — the scan above
+      # arm64 is half of what consumers pull and needs its own scan: the scan above
       # resolves the runner's platform out of the index, so it only ever examined
-      # amd64. Same digest, other architecture. The runtime verification stays
+      # amd64. Same digest, other architecture. It runs BEFORE the image is verified:
+      # that step pulls the amd64 image into the local daemon, and a scanner that finds
+      # a same-named local image could examine it instead. The runtime verification stays
       # amd64-only: it needs `docker run`, and the full suite under QEMU emulation is
       # slow enough to become its own reliability problem.
       - name: Scan the arm64 image with Trivy
@@ -254,10 +247,20 @@ jobs:
           ignore-unfixed: true
           trivyignores: .trivyignore
 
+      # Trivy reads a filesystem; it never runs anything, so an image that cannot
+      # boot passes it cleanly. This boots it: the security model of the default web
+      # stack, and the runtime contract separate services are built on. A script
+      # rather than inline, so it runs unchanged against a local `./build.sh` result.
+      - name: Verify the image
+        env:
+          IMAGE: ${{ steps.digest.outputs.ref }}
+        run: .github/scripts/verify-image.sh "$IMAGE"
+
   # Promote the digest that passed every gate in `build` onto the release tags. This
   # is a manifest operation, not a rebuild: no layer can differ from what was scanned
-  # and booted. The date-stamped tag exists so a bad rebuild can be rolled back to a
-  # specific earlier one; the bare version tag is what consumers track.
+  # and booted. The date-stamped tag records which image each day published (a second
+  # run on the same day moves it, so roll back by digest — README "Rolling back"); the
+  # bare version tag is what consumers track.
   #
   # Its own job, on a fresh runner, so the registry credential is never on a machine
   # where a third-party action (the Trivy scans in `build`) has run: logging out
@@ -269,9 +272,7 @@ jobs:
   #
   # The `docker-hub` environment is where the controls that hold against someone
   # with write access live, and they are configured in the repository settings,
-  # not here: restrict its deployment branches to `main` and `8.*`, require a
-  # reviewer, and keep DOCKERHUB_USERNAME/DOCKERHUB_TOKEN as environment secrets so
-  # no other job can read them.
+  # not here — see README "Rebuild cadence", item 1, for the branch policy and secrets.
   promote:
     name: Promote the verified digest
     needs: [config-scan, build]

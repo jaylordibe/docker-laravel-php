@@ -39,8 +39,9 @@ rewrite. Run one-off commands as the application user:
 
 **Running something as the app from a child image** (a healthcheck, a setup step): use
 `/usr/local/bin/as-app <command>`, this image's `gosu`. It is the one place the privilege
-drop is written — `www-data`, inheritable capabilities cleared, `no_new_privs`,
-`HOME=/var/www` — and it runs the command unchanged when already unprivileged.
+drop is written — `www-data`, inheritable capabilities cleared, `no_new_privs`, `HOME` set to
+`www-data`'s home (`/var/www`) as `gosu` does — and it runs the command unchanged when already
+unprivileged.
 
 **Wrapping the entrypoint in a child image?** Docker resets an inherited `CMD` whenever
 a child image sets its own `ENTRYPOINT`, so the child must declare `CMD` too — or pass
@@ -53,9 +54,10 @@ unpinned `FROM` makes the same commit build a different image tomorrow.
 
 ## Breaking changes for consumers
 
-These change runtime behaviour. An existing container keeps running untouched, but each one
-picks these up on its **next pull or restart** — including an unplanned restart, since `8.5`
-is a mutable tag.
+These change runtime behaviour. An existing container keeps running untouched; each one picks
+these up when it is next **re-created from a freshly pulled `8.5`** (`compose pull && up`, a
+rescheduled pod) — a plain restart reuses the image it already has. Consumers that pin by digest
+pick them up only when they accept the digest bump.
 
 | Change | What breaks |
 |---|---|
@@ -67,10 +69,11 @@ is a mutable tag.
 | Client-IP reconstruction is now opt-in | Unchanged by default: `Request::ip()` still reports the direct peer. Set `TRUSTED_PROXIES` to your edge's address to get real client IPs — see below. |
 | `add-apt-repository`, `lsb-release` removed | Consumer Dockerfiles calling them fail at build time (loud, not silent). |
 | A command passed to the container now **runs** (it used to be ignored, and supervisord started anyway) | A `docker run <image> <args>`, a compose `command:`, an orchestrator `args:`/`command`, or a `CMD` in a child Dockerfile — all silently ignored before — now replaces the web stack and runs as `www-data`. Remove it to keep the web stack. |
-| `HORIZON_ENABLED` must be `true` or `false` | Any other value stops the container at start, with a message naming the variable. Unset means `true`, as before. |
+| `HORIZON_ENABLED` must be `true` or `false` | For the web stack, any other value stops the container at start, with a message naming the variable. Unset means `true`, as before. |
 | The default command is now the image's `CMD`, and `/entrypoint.sh` with **no command** stops the container | A child image that sets its own `ENTRYPOINT` and execs `/entrypoint.sh` with no arguments (Docker resets the inherited `CMD` when a child sets `ENTRYPOINT`) exits at start with `no command to run`. Declare a `CMD` in the child, or pass the web-stack command explicitly. Children that keep the base `ENTRYPOINT` and set no `CMD` of their own are unaffected. |
 | Horizon in the web stack is switched by `HORIZON_ENABLED`, not by editing `supervisord.conf` | `[program:horizon]` now reads `autostart=%(ENV_HORIZON_ENABLED)s`. A child image that disabled Horizon by rewriting a literal `autostart=true` no longer matches anything, and Horizon silently runs again. Set `HORIZON_ENABLED=false` instead. |
 | The image `HEALTHCHECK` follows the running command | The web stack is still probed through php-fpm. Any other command reports healthy — it is PID 1, so its exit is the failure signal. A child that keeps the base `HEALTHCHECK` for a worker should replace it with an application-level check. |
+| The ownership fix no longer follows links | `storage/`, `bootstrap/cache` and `EXTRA_WRITABLE_PATHS` entries are chowned without following symlinks (`chown -h`), and a regular file with more than one hard link is skipped. A symlink into a mounted directory, or a hard-linked file, keeps its owner — give such a target to `www-data` yourself. |
 
 ## Rebuild cadence — read this first
 
@@ -82,17 +85,22 @@ downstream application, even though nothing in the application changed.
 Rebuild cadence, not the Dockerfile, is the control:
 
 - `.github/workflows/build.yml` builds, scans and publishes on every push to a version branch.
-- `.github/workflows/scheduled-rebuild.yml` re-runs that weekly for every branch in its matrix — currently `8.5` only; a branch joins once it carries the same entrypoint contract and CI scripts.
+- `.github/workflows/scheduled-rebuild.yml`, on `main`, re-runs it weekly for each version branch it lists, calling that branch's `build.yml` by reference; that file is the authoritative list of supported branches. A branch joins once it carries the same entrypoint contract and CI scripts; adding one also means adding it to `main`'s `dependabot.yml` and to the `docker-hub` environment's deployment branches (below).
 
 Three things are required for this to actually work, all in the repository settings:
 
 1. **A `docker-hub` environment** holding `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` as
    *environment* secrets (not repository secrets, which every job could read), with its
-   deployment branches restricted to `main` and `8.*`. Only the `promote` job runs in it.
-   Adding a required reviewer is possible, but then every weekly rebuild waits for a
-   human before its security updates publish.
-2. **`scheduled-rebuild.yml` must exist on the default branch (`main`).** GitHub only runs
-   `schedule` triggers there, so while it lives only on a version branch it will never fire.
+   deployment branches restricted to exactly `main` and the supported version branches
+   — not a `8.*` wildcard, which any new branch would match. Only the `promote`
+   job runs in it. Use a CI-only Docker Hub access token for it, and rotate any token
+   that was previously stored as a repository secret.
+   No required reviewer: the weekly rebuild exists to publish OS security updates
+   unattended, and a reviewer would hold every one of them until someone approves.
+2. **`main` (the default branch) carries `.github/workflows/scheduled-rebuild.yml` and
+   `.github/dependabot.yml`.** GitHub runs `schedule` triggers, and Dependabot reads its
+   configuration, only from the default branch; both reference the version branches rather
+   than copying their workflows.
 3. **GitHub Packages enabled** for the repository: every build is staged in
    `ghcr.io/<owner>/laravel-php` with the workflow's own `GITHUB_TOKEN`.
 
@@ -103,10 +111,26 @@ means a refreshed base never reaches their build or their scan.
 ## Rolling back a bad release
 
 Revert the offending commit on the version branch and let CI publish again. That is the
-only rollback that holds: the weekly rebuild republishes the branch head onto the version
-tag, so re-pointing `8.5` at an older digest by hand (`docker buildx imagetools create
---tag jaylordibe/laravel-php:8.5 jaylordibe/laravel-php:8.5-YYYYMMDD`) only bridges the gap
-until the next scheduled run — use it for minutes, not days.
+rollback that holds: the weekly rebuild republishes the branch head onto the version tag.
+
+To bridge the gap until then, re-point the tag at the last good image **by digest** —
+a dated tag (`8.5-YYYYMMDD`) is re-pushed by a second build on the same day, a digest
+never changes:
+
+```bash
+docker buildx imagetools create --tag jaylordibe/laravel-php:8.5 \
+    jaylordibe/laravel-php@sha256:<last good digest>
+```
+
+This needs a Docker Hub push credential, and lasts only until the next scheduled run.
+Every publish's digest is printed in its `promote` job log, so the last good one is
+always on record.
+
+**The first CI publish is the exception.** Reverting it cannot republish: the workflow it
+reverts to has no `docker-hub` environment and pushes before logging in. If that release
+is bad, re-point by digest as above to the image `8.5` served before it
+(`sha256:62a6b2eb5582de86e4c174375db402bc2e3891dd7dce2c31afc32c570ecdc94a`), disable the
+scheduled rebuild on `main` so it does not overwrite the re-point, and fix forward on `8.5`.
 
 Consumers pinned by digest are untouched either way; a consumer rolls back by reverting
 its own digest bump.
@@ -249,8 +273,9 @@ someone else's file being created in the first place — keep it on for hosts ru
    The config files carry an `@PHP_VERSION@` placeholder that the build substitutes,
    and the build fails if any placeholder survives, so the fpm socket path and the
    fpm binary name cannot drift out of step.
-2. `.github/workflows/scheduled-rebuild.yml` — the branch matrix, when adding a version.
-   This lives on `main`, not on the version branch.
+2. On `main`: add a job for the new branch to `.github/workflows/scheduled-rebuild.yml`
+   (it calls that branch's `build.yml` by reference), and an update entry with its
+   `target-branch` to `.github/dependabot.yml`.
 
 `build.sh` derives its tag from the current branch, so it needs no edit.
 

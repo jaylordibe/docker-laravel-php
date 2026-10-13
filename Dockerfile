@@ -28,7 +28,8 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # update published after a build stays missing until the NEXT build, and shows up
 # as HIGH CVEs (openssl, nginx) in every downstream project's image scan. The
 # upgrade makes a rebuild actually mean "current", which in turn makes REBUILD
-# CADENCE the control, not this line — see .github/workflows/scheduled-rebuild.yml.
+# CADENCE the control, not this line — see .github/workflows/scheduled-rebuild.yml on
+# `main`.
 #
 # Always-Include-Phased-Updates: Ubuntu rolls updates out to a fraction of
 # machines at a time, keyed on the machine ID. Without this flag, whether a given

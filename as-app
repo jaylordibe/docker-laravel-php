@@ -11,9 +11,9 @@
 # `setpriv` (util-linux, already in the image) execs in place, so the command keeps
 # this process's PID — PID 1 when entrypoint.sh calls it — and receives SIGTERM
 # directly. It clears the inheritable capabilities and sets no_new_privs, so no exec
-# (a setuid binary, a file with capabilities) can take the process back up. HOME
-# follows the user: root's is unreadable to www-data, and tools that write under ~
-# (Composer, psysh) would fail there. Already unprivileged (`--user`): runs as is.
+# (a setuid binary, a file with capabilities) can take the process back up. HOME is
+# set to /var/www — www-data's home in passwd, which is what gosu sets — instead of
+# inheriting root's. Already unprivileged (`--user`): runs as is.
 set -eu
 
 if [ "$(id -u)" = "0" ]; then
