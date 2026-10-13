@@ -118,6 +118,8 @@ COPY conf/php/www.conf /etc/php/${PHP_VERSION}/fpm/pool.d/www.conf
 COPY conf/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
 COPY start-horizon-if-present.sh /usr/local/bin/start-horizon-if-present.sh
+COPY healthcheck.sh /usr/local/bin/healthcheck.sh
+COPY as-app /usr/local/bin/as-app
 COPY entrypoint.sh /entrypoint.sh
 
 # ENV PHP_VERSION above is the ONLY place the version is written. The three config
@@ -128,7 +130,8 @@ COPY entrypoint.sh /entrypoint.sh
 # which `nginx -t` happily accepts. The grep is the enforcement: an unsubstituted
 # placeholder fails the build rather than shipping.
 RUN set -eux; \
-    chmod +x /usr/local/bin/start-horizon-if-present.sh /entrypoint.sh; \
+    chmod +x /usr/local/bin/start-horizon-if-present.sh /usr/local/bin/healthcheck.sh \
+        /usr/local/bin/as-app /entrypoint.sh; \
     sed -i "s/@PHP_VERSION@/${PHP_VERSION}/g" \
         /etc/nginx/conf.d/default.conf \
         /etc/php/${PHP_VERSION}/fpm/pool.d/www.conf \
@@ -141,20 +144,23 @@ RUN set -eux; \
 # The privilege model (root masters, www-data workers, and why DS-0002 is accepted)
 # is recorded in .trivyignore, which downstream repos are pointed at.
 
-# Liveness/readiness for orchestrators.
-#
-# This deliberately does NOT probe an application route (e.g. Laravel's /up): a
-# base image that depends on app code marks every consumer without that route
-# permanently unhealthy, which blocks `depends_on: condition: service_healthy`.
-# php-fpm's own ping.path answers "pong" with no application involved, and routing
-# it through nginx means a green check proves BOTH processes are serving. The
-# endpoint is served by a listener bound to 127.0.0.1:8080 in default.conf,
-# which no peer container can reach regardless of the headers it sends.
+# Liveness for orchestrators. It follows what the container runs — the web stack is
+# probed through php-fpm's ping, any other command is its own PID 1. The reasoning
+# is in healthcheck.sh.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/fpm-ping || exit 1
+    CMD ["/usr/local/bin/healthcheck.sh"]
 
 LABEL org.opencontainers.image.title="laravel-php" \
       org.opencontainers.image.description="Ubuntu 24.04 + nginx + PHP ${PHP_VERSION}-FPM + Horizon for Laravel APIs; web/app services run as www-data." \
       org.opencontainers.image.source="https://github.com/jaylordibe/docker-laravel-php"
 
+# Whether the web stack's supervisord also runs Horizon. On by default so a single
+# container is a complete application; a deployment that runs Horizon as its own
+# service sets it to false on the web service. This line is the only default —
+# supervisord.conf reads it and entrypoint.sh only validates it.
+ENV HORIZON_ENABLED=true
+
+# entrypoint.sh prepares the container, then runs the command: the web stack by
+# default, or whatever command a service passes, as www-data. See its header.
 ENTRYPOINT ["/entrypoint.sh"]
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]

@@ -1,72 +1,28 @@
 #!/usr/bin/env bash
-set -e
+#
+# Builds the image LOCALLY, for this machine's architecture, and loads it into the
+# local Docker daemon. It never pushes and never touches git.
+#
+# Publishing is CI's job alone (.github/workflows/build.yml): push the version
+# branch and that workflow builds once, scans with Trivy, boots the image to verify
+# the runtime security model, and only then promotes the verified digest onto the
+# release tags — so every published image passed those gates and traces back to a
+# commit. A push from here would skip all of them.
+#
+# To try a consuming application against the result:
+#
+#     ./build.sh
+#     docker run --rm laravel-php:8.5-local
+set -euo pipefail
 
-# Define variables
-IMAGE_NAME="jaylordibe/laravel-php"
-# Derived from the branch, not hardcoded. This repo keeps one branch per PHP version
-# and the tag is the version, so a hardcoded value meant running this script on 8.4
-# after forgetting to edit it would publish an 8.4 image onto the :8.5 tag that
-# production tracks — ungated, since this path runs no Trivy scan and no runtime
-# verification. CI (.github/workflows/build.yml) derives it the same way.
+# Derived from the branch: this repo keeps one branch per PHP version and the
+# version is the tag.
 IMAGE_TAG="$(git rev-parse --abbrev-ref HEAD)"
 
-# Check if a builder instance named 'multiarch-builder' exists; if not, create and use it
-if ! docker buildx inspect multiarch-builder >/dev/null 2>&1; then
-    echo "Creating a new builder instance named 'multiarch-builder'..."
-    docker buildx create --name multiarch-builder --use
-else
-    echo "Using existing builder instance 'multiarch-builder'..."
-    docker buildx use multiarch-builder
-fi
+# No registry namespace, so the result cannot be pushed to Docker Hub by accident.
+IMAGE="laravel-php:${IMAGE_TAG}-local"
 
-# Ensure the builder is bootstrapped
-echo "Bootstrapping the builder instance..."
-docker buildx inspect --bootstrap
+# --pull re-resolves `FROM ubuntu:24.04`, so a local build sees the same base CI does.
+docker build --pull -t "$IMAGE" .
 
-# Build and push the multi-platform image
-echo "Building and pushing the multi-platform image..."
-
-# Detect platform dynamically
-PLATFORM=""
-ARCH=$(uname -m)
-
-if [[ "$(uname)" == "Darwin" ]]; then
-    # Mac OS X platform
-    if [[ "${ARCH}" == "arm64" ]]; then
-        PLATFORM="linux/arm64"
-    else
-        PLATFORM="linux/amd64"
-    fi
-elif [[ "$(uname)" == "Linux" ]]; then
-    # GNU/Linux platform
-    if [[ "${ARCH}" == "x86_64" ]]; then
-        PLATFORM="linux/amd64"
-    elif [[ "${ARCH}" == "aarch64" ]]; then
-        PLATFORM="linux/arm64"
-    else
-        echo "Unsupported architecture: ${ARCH}"
-        exit 1
-    fi
-else
-    echo "Unsupported operating system: $(uname)"
-    exit 1
-fi
-
-echo "Using platform: ${PLATFORM}..."
-
-# Build and push the image
-#docker buildx build \
-#    --platform "${PLATFORM}" \
-#    -t "${IMAGE_NAME}:${IMAGE_TAG}" \
-#    --push .
-docker buildx build \
-    --platform linux/amd64,linux/arm64 \
-    -t "${IMAGE_NAME}:${IMAGE_TAG}" \
-    --push .
-
-echo "Build and push completed successfully."
-
-# Push the source code to the repository
-git add .
-git commit -m "Updated docker image" || true
-git push
+echo "Built ${IMAGE}"

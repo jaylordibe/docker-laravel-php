@@ -1,37 +1,75 @@
 #!/usr/bin/env bash
+#
+# Prepares the container, then runs its command.
+#
+# The default command (the Dockerfile's CMD) is the web stack: supervisord running
+# nginx, php-fpm and (unless HORIZON_ENABLED=false) Horizon. Any other command — `php
+# artisan horizon`, `php artisan schedule:run`, `php artisan migrate --force` —
+# runs as www-data and becomes PID 1, so SIGTERM from the container runtime reaches
+# it directly. That is what lets one image run as separate web, worker, scheduler
+# and migration services, each supervised and scaled by the platform rather than by
+# a process manager inside the container.
+#
+#     docker run <image>                              web stack (CMD)
+#     docker run -e HORIZON_ENABLED=false <image>     web stack without Horizon
+#     docker run <image> php artisan horizon          queue worker only
+#
+# A root shell for debugging bypasses all of this: `docker run --entrypoint bash`.
 set -euo pipefail
 
 APP_DIR="/var/www/html"
+APP_USER="www-data"
+# Shared with healthcheck.sh: present only in a container whose command is the web stack.
+WEB_STACK_MARKER="/run/laravel-php/web-stack"
+
+log() { echo "entrypoint: $*" >&2; }
 
 # php-fpm workers and the horizon process both run as www-data, so Laravel's two
 # runtime-writable paths must be owned by www-data. Fixing it here (as root, at
 # start) rather than at build time keeps it correct however the consuming app
 # COPYed its source in — and for bind-mounted volumes, where build-time ownership
-# does not survive at all.
+# does not survive at all. It runs BEFORE anything executes as www-data.
 #
-# One traversal, and it writes only the inodes that are actually wrong. `find ...
-# -exec chown +` replaces a probe-then-`chown -R` pair that walked the tree twice
-# and re-chowned every entry: on a Laravel app using the file cache/session driver
-# (10^4-10^6 files under storage/framework) an unconditional recursive chown costs
-# tens of seconds on a bind mount or network volume, on the critical path before
-# supervisord starts.
+# One traversal, and it writes only the inodes that are actually wrong: on a tree of
+# 10^4-10^6 cache/session files an unconditional recursive chown costs tens of seconds
+# before the service starts.
 #
-# It must be a tree walk rather than a stat on the directory, because PARTIAL
-# ownership is the case that actually bites: an app image that runs
-# `chown -R www-data storage` at build and then `php artisan config:cache` as root
-# leaves bootstrap/cache owned by www-data with config.php inside it owned by root.
-# A directory stat sees www-data, skips the fix, and php-fpm cannot rewrite the cache.
+# These trees are writable by www-data, so the root walk must not be steerable from
+# inside them: `-execdir` runs chown from the directory find actually walked, so no
+# parent is re-resolved by path; `chown -h` changes a symlink itself, never its
+# target; and a regular file with more than one link is skipped — it may be a hard
+# link to a file outside the tree. (Creating such a link to a file you do not own is
+# what the kernel's fs.protected_hardlinks, on by default, already forbids.)
 #
-# EXTRA_WRITABLE_PATHS extends the list. Dropping Horizon to www-data means jobs
-# writing outside these paths — public/uploads, a custom disk root, a mounted export
-# dir — fail as a job exception rather than a container error, and a base image that
-# creates that problem should not hand back a fix covering only its own two paths.
+# EXTRA_WRITABLE_PATHS extends the list, for anything queue jobs write outside these
+# paths — public/uploads, a custom disk root, a mounted export dir. It is operator
+# configuration: whatever it names becomes www-data's.
 #
 # A failure is a WARNING, not fatal. Being unable to chown is normal on a read-only
 # bind mount, an SMB/CIFS/NFS-backed volume, or a uid-mapped rootless mount, and on
 # several of those the application still works. Refusing to start would convert a
 # working deployment into a container that never boots, which is a worse failure
 # than the one it guards against.
+#
+# Skipped when the container already runs unprivileged (`--user`): there is nothing
+# it could change, and the warning would be noise on every start.
+ensure_writable() {
+    local path
+
+    [ "$(id -u)" = "0" ] || return 0
+
+    for path in "${APP_DIR}/storage" "${APP_DIR}/bootstrap/cache" ${EXTRA_WRITABLE_PATHS:-}; do
+        [ -d "$path" ] || continue
+
+        if ! find "$path" ! -user "$APP_USER" ! \( -type f -links +1 \) \
+            -execdir chown -h "${APP_USER}:${APP_USER}" {} + 2>/dev/null; then
+            log "WARNING: could not take ownership of ${path} for ${APP_USER}."
+            log "php-fpm and horizon run as ${APP_USER} and need to write there;"
+            log "expect permission errors if this mount is not already writable."
+        fi
+    done
+}
+
 # --- Trusted proxies ------------------------------------------------------------
 # nginx cannot read environment variables, so the realip configuration is rendered
 # here, before supervisord starts nginx.
@@ -54,43 +92,82 @@ APP_DIR="/var/www/html"
 # 127.0.0.0/8 is never trusted, whatever is set: nothing legitimately reaches nginx
 # from loopback, so trusting it only helps an attacker assert
 # `X-Forwarded-For: 127.0.0.1` and be taken for a local caller.
-REALIP_CONF=/etc/nginx/conf.d/00-realip.conf
-{
-    echo "# Generated by entrypoint.sh from TRUSTED_PROXIES. Do not edit."
-    if [ -n "${TRUSTED_PROXIES:-}" ]; then
-        for proxy in ${TRUSTED_PROXIES}; do
-            case "$proxy" in
-                127.*|::1|localhost)
-                    echo "entrypoint: refusing to trust loopback proxy '${proxy}'." >&2
-                    continue
-                    ;;
-            esac
-            echo "set_real_ip_from ${proxy};"
-        done
-        echo "real_ip_header X-Forwarded-For;"
-        echo "real_ip_recursive on;"
-    else
-        echo "# TRUSTED_PROXIES unset: realip disabled, \$remote_addr is the true peer."
-    fi
-} > "$REALIP_CONF"
+render_realip_config() {
+    local proxy
+    local realip_conf=/etc/nginx/conf.d/00-realip.conf
 
-# A typo in TRUSTED_PROXIES would otherwise surface as a supervisord crash loop with
-# the real error buried in nginx's output.
-if ! nginx -t >/dev/null 2>&1; then
-    echo "entrypoint: FATAL: nginx rejected the generated realip config." >&2
-    echo "entrypoint: check TRUSTED_PROXIES='${TRUSTED_PROXIES:-}'" >&2
-    nginx -t >&2 || true
+    {
+        echo "# Generated by entrypoint.sh from TRUSTED_PROXIES. Do not edit."
+        if [ -n "${TRUSTED_PROXIES:-}" ]; then
+            for proxy in ${TRUSTED_PROXIES}; do
+                case "$proxy" in
+                    127.*|::1|localhost)
+                        log "refusing to trust loopback proxy '${proxy}'."
+                        continue
+                        ;;
+                esac
+                echo "set_real_ip_from ${proxy};"
+            done
+            echo "real_ip_header X-Forwarded-For;"
+            echo "real_ip_recursive on;"
+        else
+            echo "# TRUSTED_PROXIES unset: realip disabled, \$remote_addr is the true peer."
+        fi
+    } > "$realip_conf"
+
+    # A typo in TRUSTED_PROXIES would otherwise surface as a supervisord crash loop
+    # with the real error buried in nginx's output.
+    if ! nginx -t >/dev/null 2>&1; then
+        log "FATAL: nginx rejected the generated realip config."
+        log "check TRUSTED_PROXIES='${TRUSTED_PROXIES:-}'"
+        nginx -t >&2 || true
+        exit 1
+    fi
+}
+
+# supervisord reads HORIZON_ENABLED through `autostart=%(ENV_HORIZON_ENABLED)s`. Its
+# default lives in the Dockerfile's ENV. Only the literals `true` and `false` are
+# accepted — stricter than supervisord, which would also take yes/no/1/0 — so the
+# documented contract is the whole contract, and a typo stops the container with a
+# message naming the variable instead of a config-parse error naming neither.
+check_horizon_enabled() {
+    case "${HORIZON_ENABLED:-}" in
+        true|false) ;;
+        *)
+            log "FATAL: HORIZON_ENABLED must be 'true' or 'false', got '${HORIZON_ENABLED:-}'."
+            exit 1
+            ;;
+    esac
+}
+
+# The default command (the web stack) is the Dockerfile's CMD. A child image that
+# sets its own ENTRYPOINT loses that CMD — Docker resets it — and must declare its
+# own; reaching here with nothing to run is that mistake, so it fails loudly.
+if [ "$#" -eq 0 ]; then
+    log "FATAL: no command to run. A child image that sets ENTRYPOINT must also set CMD."
     exit 1
 fi
 
-for path in "${APP_DIR}/storage" "${APP_DIR}/bootstrap/cache" ${EXTRA_WRITABLE_PATHS:-}; do
-    [ -d "$path" ] || continue
+# The web stack keeps root (supervisord); every other command drops to www-data.
+case "$1" in supervisord|/usr/bin/supervisord) WEB_STACK=true ;; *) WEB_STACK=false ;; esac
 
-    if ! find "$path" ! -user www-data -exec chown www-data:www-data {} + 2>/dev/null; then
-        echo "entrypoint: WARNING: could not take ownership of ${path} for www-data." >&2
-        echo "entrypoint: php-fpm and horizon run as www-data and need to write there;" >&2
-        echo "entrypoint: expect permission errors if this mount is not already writable." >&2
-    fi
-done
+if [ "$WEB_STACK" = true ]; then
+    # Record the decision for healthcheck.sh, so it probes php-fpm exactly when this
+    # branch ran — whatever sits at PID 1 (an init such as `docker run --init` puts
+    # docker-init there). Written first, so the container is not reported healthy
+    # while the setup below is still running. /run is root-owned; www-data cannot
+    # create or remove the marker.
+    mkdir -p "$(dirname -- "$WEB_STACK_MARKER")"
+    : > "$WEB_STACK_MARKER"
 
-exec /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf
+    # supervisord stays root: it setuids its children (see .trivyignore).
+    check_horizon_enabled
+    render_realip_config
+    ensure_writable
+    exec "$@"
+fi
+
+# Any other command runs application code, so it runs as www-data — the same user
+# php-fpm and Horizon use under supervisord — through as-app, which keeps it PID 1.
+ensure_writable
+exec /usr/local/bin/as-app "$@"

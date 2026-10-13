@@ -29,9 +29,9 @@ on:
       - '8.*'
   pull_request:
   workflow_dispatch:
-  # Called per-branch by scheduled-rebuild.yml. Note that a reusable workflow is
-  # always resolved from the DEFAULT branch's copy of this file, while the ref
-  # below controls which branch's Dockerfile actually gets built.
+  # Called per-branch by scheduled-rebuild.yml. The caller's own commit supplies
+  # this file (a local `uses: ./…` is read from the commit the caller runs on), and
+  # the ref below controls which branch's Dockerfile actually gets built.
   workflow_call:
     inputs:
       ref:
@@ -51,7 +51,12 @@ permissions:
   contents: read
 
 env:
+  # The release image consumers pull, on Docker Hub. Only the `promote` job writes it.
   IMAGE_NAME: jaylordibe/laravel-php
+  # Where every build is staged before it has passed the gates: this repository's
+  # own GitHub Container Registry package, written with the job-scoped GITHUB_TOKEN,
+  # so no job that runs a third-party scanner ever holds the Docker Hub credential.
+  STAGING_IMAGE: ghcr.io/${{ github.repository_owner }}/laravel-php
 
 jobs:
   # Reads the checkout, not the built image, so it has no dependency on the build and
@@ -68,11 +73,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref || github.ref }}
 
-      - uses: aquasecurity/trivy-action@v0.36.0
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: config
           scan-ref: .
@@ -82,21 +87,39 @@ jobs:
           trivyignores: .trivyignore
 
   build:
-    name: Build, scan and publish
+    name: Build, scan and stage
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # packages: write for the staging push to GHCR — scoped to this repository and
+    # to this job's lifetime. No Docker Hub secret is referenced in this job.
+    permissions:
+      contents: read
+      packages: write
+    # Handed to the promote job, which runs on a fresh runner.
+    outputs:
+      publish: ${{ steps.meta.outputs.publish }}
+      tag: ${{ steps.meta.outputs.tag }}
+      date_tag: ${{ steps.meta.outputs.date_tag }}
+      ref: ${{ steps.digest.outputs.ref }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Resolve image tag
         id: meta
+        # Through env, never interpolated into the script: a ref name can contain
+        # shell syntax, and `${{ }}` is substituted before bash parses the line.
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.ref || github.ref_name }}"
+          TAG="${INPUT_REF:-$REF_NAME}"
           # A pull_request ref_name looks like "42/merge", which is not a usable
           # tag. Nothing is pushed on a PR anyway, so any local-only name will do.
           case "$TAG" in
@@ -104,14 +127,48 @@ jobs:
           esac
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "date_tag=${TAG}-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          # Only a version BRANCH publishes. A pull request, a manual dispatch from
+          # any other branch, or a dispatch from a git TAG that happens to be named
+          # like one (`8.5`) runs every gate against a local amd64 build and pushes
+          # nothing — otherwise a writer could publish unreviewed code onto the tag
+          # every consumer tracks. A scheduled call passes the branch name as an
+          # input (a called workflow sees the caller's event, so the input is what
+          # identifies it).
+          #
+          # This prevents ACCIDENTS. It cannot stop someone with write access, who
+          # can change this file on their own branch; the `promote` job's
+          # environment and its deployment-branch policy are what do that.
+          if [ -n "$INPUT_REF" ] || [ "$REF_TYPE" = "branch" ]; then
+            IS_BRANCH=true
+          else
+            IS_BRANCH=false
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$IS_BRANCH" = true ] && printf '%s' "$TAG" | grep -Eq '^8\.[0-9]+$'; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      # Only the arm64 leg needs emulation, and a PR builds amd64 only.
+      # Only the arm64 leg needs emulation, and a non-publishing run builds amd64 only.
       - name: Set up QEMU
-        if: github.event_name != 'pull_request'
-        uses: docker/setup-qemu-action@v3
+        if: steps.meta.outputs.publish == 'true'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # The staging registry, with the job-scoped GITHUB_TOKEN. The scans and boots
+      # below pull the staged digest from it, so the login stays for the job. The
+      # most that token allows is overwriting a staging tag, which cannot change
+      # what is promoted: promotion copies the DIGEST this job verified. A run that
+      # does not publish never logs in.
+      - name: Log in to the staging registry
+        if: steps.meta.outputs.publish == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       # Build ONCE, for both architectures, and push to a staging tag. Everything
       # below then scans and boots THAT EXACT ARTIFACT by digest, and the release
@@ -122,41 +179,46 @@ jobs:
       # `apt-get upgrade` and could resolve a different package set than the scanner
       # ever saw. With caching off (see header) that divergence was guaranteed.
       #
-      # `:ci-staging-<branch>` is overwritten every run and is not a tag any consumer
-      # should track. A run that fails a gate leaves it pointing at a rejected build;
-      # the release tags never move.
+      # `ghcr.io/<owner>/laravel-php:ci-staging-<branch>` is overwritten every run and
+      # is not a tag any consumer should track. A run that fails a gate leaves it
+      # pointing at a rejected build; the release tags never move.
       - name: Build and push to staging
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           # buildx cannot `load` a multi-platform result into the docker daemon, and a
           # PR has nowhere to push to, so a PR builds amd64 only and keeps it local.
-          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
-          push: ${{ github.event_name != 'pull_request' }}
-          load: ${{ github.event_name == 'pull_request' }}
+          platforms: ${{ steps.meta.outputs.publish == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ steps.meta.outputs.publish == 'true' }}
+          load: ${{ steps.meta.outputs.publish != 'true' }}
           pull: true
           no-cache: true
-          tags: ${{ env.IMAGE_NAME }}:ci-staging-${{ steps.meta.outputs.tag }}
+          tags: ${{ env.STAGING_IMAGE }}:ci-staging-${{ steps.meta.outputs.tag }}
 
       - name: Resolve the built digest
         id: digest
+        env:
+          PUBLISH: ${{ steps.meta.outputs.publish }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
           # Everything downstream refers to the image by digest, so the artifact that
-          # is scanned, booted and finally promoted is provably the same one. A PR
-          # never pushes, so there is no digest to refer to — it uses the local tag.
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "ref=${{ env.IMAGE_NAME }}:ci-staging-${{ steps.meta.outputs.tag }}" >> "$GITHUB_OUTPUT"
+          # is scanned, booted and finally promoted is provably the same one. A run
+          # that does not publish never pushes, so there is no digest to refer to —
+          # it uses the local tag.
+          if [ "$PUBLISH" != "true" ]; then
+            echo "ref=${STAGING_IMAGE}:ci-staging-${TAG}" >> "$GITHUB_OUTPUT"
           else
-            echo "ref=${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+            echo "ref=${STAGING_IMAGE}@${DIGEST}" >> "$GITHUB_OUTPUT"
           fi
 
       # This repository IS the base image, so an OS-package CVE here is ours to fix
       # rather than something to inherit and suppress downstream. Failing the build
       # is what stops it reaching every consuming application.
       - name: Scan the image with Trivy
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ steps.digest.outputs.ref }}
           format: table
@@ -166,86 +228,13 @@ jobs:
           trivyignores: .trivyignore
 
       # Trivy reads a filesystem; it never runs anything, so an image that cannot
-      # boot passes it cleanly. These checks assert the security model actually
-      # holds at runtime, with NO application deployed into the image — which is
-      # also what proves the healthcheck does not depend on app code.
-      - name: Verify the runtime security model
-        run: |
-          set -euo pipefail
-
-          docker run -d --name verify ${{ steps.digest.outputs.ref }}
-          trap 'docker logs verify || true; docker rm -f verify >/dev/null 2>&1 || true' EXIT
-
-          echo '::group::wait for the container to report healthy'
-          for i in $(seq 1 30); do
-            status="$(docker inspect --format '{{.State.Health.Status}}' verify)"
-            echo "  attempt ${i}: ${status}"
-            [ "$status" = "healthy" ] && break
-            [ "$status" = "unhealthy" ] && { echo "container went unhealthy"; exit 1; }
-            sleep 2
-          done
-          [ "$(docker inspect --format '{{.State.Health.Status}}' verify)" = "healthy" ]
-          echo '::endgroup::'
-
-          echo '::group::workers must not run as root'
-          docker exec verify ps -eo user,args --no-headers
-          # nginx and php-fpm keep a root master by design; every WORKER must have
-          # dropped to www-data. A regression here silently hands request handling
-          # and application code back to root.
-          #
-          # The bracket classes are load-bearing: `[n]ginx` matches "nginx" in ps
-          # output, but this command's own argv contains the literal "[n]ginx", which
-          # the pattern does not match. Without that, grep finds its own process line
-          # and neither assertion below can ever fail.
-          WORKERS='ps -eo user,args --no-headers | grep -E "[n]ginx: worker|[p]hp-fpm: pool"'
-          if docker exec verify sh -c "$WORKERS | grep '^root'"; then
-            echo "FAIL: a request-handling worker is running as root"
-            exit 1
-          fi
-          # Guard against the inverse failure: a pattern matching nothing at all would
-          # also "pass" the check above.
-          test "$(docker exec verify sh -c "$WORKERS | wc -l")" -gt 0
-          echo '::endgroup::'
-
-          echo '::group::fpm ping answers without an application present'
-          docker exec verify curl -fsS http://127.0.0.1:8080/fpm-ping | grep -qx pong
-          echo '::endgroup::'
-
-          echo '::group::horizon degrades cleanly with no application present'
-          docker exec verify supervisorctl status horizon || true
-          # With no app in the image the wrapper should exit 0 and sit in EXITED.
-          # FATAL here means the retry semantics regressed — the state a container
-          # used to reach permanently when Redis was slow to start, which stops queue
-          # processing silently until someone intervenes by hand.
-          # `supervisorctl status <name>` exits 3 for ANY non-RUNNING state, including
-          # the expected EXITED. Piping it into grep under `set -o pipefail` made the
-          # pipeline inherit that 3 whatever grep found, so this branch was unreachable
-          # and a real FATAL regression would have been published silently. Capture
-          # first, then match.
-          horizon_status="$(docker exec verify supervisorctl status horizon || true)"
-          if printf '%s' "$horizon_status" | grep -q FATAL; then
-            echo "FAIL: horizon reached FATAL; it must not be unrecoverable"
-            exit 1
-          fi
-          echo '::endgroup::'
-
-          echo '::group::configuration files parse'
-          docker exec verify nginx -t
-          # Globbed, not hardcoded: this file is cherry-picked to the 8.3/8.4 branches
-          # and called by scheduled-rebuild.yml with those refs.
-          docker exec verify sh -c '/usr/sbin/php-fpm* -t'
-          echo '::endgroup::'
-
-          echo '::group::hardening assertions'
-          # packagekit was the source of 3 of the 7 HIGH CVEs that prompted all of
-          # this; it must never come back. Note this does NOT assert python3 is
-          # absent — supervisor is a Python program and depends on it.
-          test "$(docker exec verify sh -c 'dpkg -l | grep -ci packagekit || true')" = "0"
-          test "$(docker exec verify sh -c 'dpkg -l | grep -ci software-properties || true')" = "0"
-          # The imagick EXTENSION stays; the CLI binaries do not.
-          docker exec verify php -m | grep -qx imagick
-          ! docker exec verify sh -c 'command -v convert || command -v magick'
-          echo '::endgroup::'
+      # boot passes it cleanly. This boots it: the security model of the default web
+      # stack, and the runtime contract separate services are built on. A script
+      # rather than inline, so it runs unchanged against a local `./build.sh` result.
+      - name: Verify the image
+        env:
+          IMAGE: ${{ steps.digest.outputs.ref }}
+        run: .github/scripts/verify-image.sh "$IMAGE"
 
       # arm64 is half of what consumers pull and needs its own scan — the scan above
       # resolves the runner's platform out of the index, so it only ever examined
@@ -253,8 +242,8 @@ jobs:
       # amd64-only: it needs `docker run`, and the full suite under QEMU emulation is
       # slow enough to become its own reliability problem.
       - name: Scan the arm64 image with Trivy
-        if: github.event_name != 'pull_request'
-        uses: aquasecurity/trivy-action@v0.36.0
+        if: steps.meta.outputs.publish == 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_PLATFORM: linux/arm64
         with:
@@ -265,24 +254,61 @@ jobs:
           ignore-unfixed: true
           trivyignores: .trivyignore
 
+  # Promote the digest that passed every gate in `build` onto the release tags. This
+  # is a manifest operation, not a rebuild: no layer can differ from what was scanned
+  # and booted. The date-stamped tag exists so a bad rebuild can be rolled back to a
+  # specific earlier one; the bare version tag is what consumers track.
+  #
+  # Its own job, on a fresh runner, so the registry credential is never on a machine
+  # where a third-party action (the Trivy scans in `build`) has run: logging out
+  # removes the token from disk, but cannot undo a PATH shim or credential helper a
+  # compromised action may have left behind for the next login.
+  #
+  # Gated on config-scan as well as build: a new HIGH/CRITICAL Dockerfile
+  # misconfiguration must stop the publish, not only turn one job red.
+  #
+  # The `docker-hub` environment is where the controls that hold against someone
+  # with write access live, and they are configured in the repository settings,
+  # not here: restrict its deployment branches to `main` and `8.*`, require a
+  # reviewer, and keep DOCKERHUB_USERNAME/DOCKERHUB_TOKEN as environment secrets so
+  # no other job can read them.
+  promote:
+    name: Promote the verified digest
+    needs: [config-scan, build]
+    if: needs.build.outputs.publish == 'true'
+    environment: docker-hub
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Reads the staged digest from GHCR; writes only to Docker Hub.
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to the staging registry (read)
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Log in to Docker Hub
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # Promote the digest that passed every gate above onto the release tags. This
-      # is a manifest operation, not a rebuild: no layer can differ from what was
-      # scanned and booted. The date-stamped tag exists so a bad rebuild can be
-      # rolled back to a specific earlier one; the bare version tag is what
-      # consumers track.
       - name: Promote the verified digest to the release tags
-        if: github.event_name != 'pull_request'
+        env:
+          IMAGE_REF: ${{ needs.build.outputs.ref }}
+          TAG: ${{ needs.build.outputs.tag }}
+          DATE_TAG: ${{ needs.build.outputs.date_tag }}
         run: |
           set -euo pipefail
           docker buildx imagetools create \
-            --tag ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }} \
-            --tag ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.date_tag }} \
-            ${{ steps.digest.outputs.ref }}
-          docker buildx imagetools inspect ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
+            --tag "${IMAGE_NAME}:${TAG}" \
+            --tag "${IMAGE_NAME}:${DATE_TAG}" \
+            "$IMAGE_REF"
+          docker buildx imagetools inspect "${IMAGE_NAME}:${TAG}"

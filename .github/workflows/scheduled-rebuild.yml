@@ -21,8 +21,13 @@ on:
     - cron: '0 4 * * 1'
   workflow_dispatch:
 
+# A called workflow can never exceed its caller's permissions, so this grants the
+# most build.yml's jobs ask for: packages: write for the GHCR staging push. The
+# Docker Hub credential is not a permission; it reaches only build.yml's `promote`
+# job, through its `docker-hub` environment.
 permissions:
   contents: read
+  packages: write
 
 jobs:
   rebuild:
@@ -31,10 +36,14 @@ jobs:
       # One unbuildable version branch must not stop the others being refreshed.
       fail-fast: false
       matrix:
+        # Only branches that carry this workflow's build.yml contract belong here:
+        # a scheduled run takes build.yml from the default branch, but it checks out,
+        # builds and verifies the listed branch — which needs healthcheck.sh,
+        # .github/scripts/verify-image.sh and .trivyignore of its own.
+        # 8.4 and 8.3 have none of them, so their legs could only fail. Re-add a
+        # branch once it has been brought up to the 8.5 entrypoint contract.
         branch:
           - '8.5'
-          - '8.4'
-          - '8.3'
     uses: ./.github/workflows/build.yml
     with:
       ref: ${{ matrix.branch }}
