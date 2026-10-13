@@ -1,0 +1,18 @@
+# Lives on `main`, the default branch: Dependabot reads its configuration only from
+# there. The workflows it maintains live on the version branches, so each update
+# names its branch.
+#
+# Every action in a version branch's workflows is pinned to a full commit SHA, with
+# its release as a trailing comment: a tag can be moved to other code, a SHA cannot.
+# Dependabot proposes each new release as a pull request that bumps both.
+#
+# The Dockerfile's `FROM ubuntu:24.04` is deliberately not pinned or bumped here: the
+# image's update model is rebuilding on the current 24.04 and running
+# `apt-get upgrade` (see README "Rebuild cadence").
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: "8.5"
+    schedule:
+      interval: weekly

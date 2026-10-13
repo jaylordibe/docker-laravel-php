@@ -1,0 +1,37 @@
+name: Scheduled rebuild
+
+# Lives on `main`, the default branch: GitHub runs `schedule` triggers only from
+# there. It holds no build logic of its own — each job calls a version branch's
+# build.yml by reference, so that file is the single source and this one only
+# says WHEN.
+#
+# `FROM ubuntu:24.04` is a snapshot, and the Dockerfile's `apt-get upgrade` only
+# makes a build current as of that build. Rebuilding weekly is what keeps OS
+# security updates flowing into the published image, and from there — through the
+# consumers' Dependabot digest bumps — into every application built on it.
+#
+# Publishing still happens only in build.yml's `promote` job, through the
+# `docker-hub` environment that holds the Docker Hub credential.
+
+on:
+  schedule:
+    - cron: '0 4 * * 1' # Monday 04:00 UTC
+  workflow_dispatch:
+
+# A called workflow can never exceed its caller's permissions, so this grants the
+# most build.yml's jobs ask for: packages: write for the GHCR staging push.
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # One job per supported version branch. `uses:` cannot be built from a matrix, so
+  # adding a version means adding a job like this one — once that branch carries
+  # build.yml and the same entrypoint contract as 8.5.
+  rebuild-8-5:
+    name: Rebuild 8.5
+    uses: jaylordibe/docker-laravel-php/.github/workflows/build.yml@8.5
+    with:
+      ref: '8.5'
+    # No `secrets: inherit`: build.yml needs only GITHUB_TOKEN and the `docker-hub`
+    # environment's own secrets, which its promote job resolves itself.
