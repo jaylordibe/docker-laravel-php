@@ -18,6 +18,11 @@
 #
 # Deliberately NOT `set -e`: non-zero exits from Horizon are the normal input to
 # the retry loop below, not a reason to abandon it.
+#
+#     start-horizon-if-present.sh            run (supervisord's [program:horizon])
+#     start-horizon-if-present.sh --check    only validate HORIZON_*; entrypoint.sh
+#                                            calls this so a bad value stops the
+#                                            container at start
 set -uo pipefail
 
 APP_DIR="/var/www/html"
@@ -38,6 +43,7 @@ child=""
 # supervisord is configured with stopasgroup/killasgroup, so a stop signals this
 # script and Horizon together. The trap exists so the loop does not treat that
 # shutdown as a crash and immediately restart what is being stopped.
+# shellcheck disable=SC2329 # invoked by the trap below
 on_terminate() {
     terminating=1
     if [ -n "$child" ]; then
@@ -47,6 +53,39 @@ on_terminate() {
 trap on_terminate TERM INT
 
 log() { echo "horizon-wrapper: $*"; }
+
+# Every HORIZON_* setting is a whole number of seconds. Validated here, next to the
+# loop that uses them, and nowhere else: a value that is not a number would break
+# the shell arithmetic below, and a zero delay or an inverted backoff range would
+# turn a Redis outage into a tight restart loop.
+check_settings() {
+    local name value
+    for name in DEPENDENCY_TIMEOUT BACKOFF_START BACKOFF_MAX HEALTHY_RUN_SECONDS; do
+        value="${!name}"
+        if ! [[ "$value" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            log "FATAL: HORIZON_${name} must be a whole number of seconds (1-999999), got '${value}'." >&2
+            return 1
+        fi
+    done
+    if [ "$BACKOFF_MAX" -lt "$BACKOFF_START" ]; then
+        log "FATAL: HORIZON_BACKOFF_MAX (${BACKOFF_MAX}) must not be below HORIZON_BACKOFF_START (${BACKOFF_START})." >&2
+        return 1
+    fi
+}
+
+if [ "${1:-}" = "--check" ]; then
+    check_settings
+    exit
+fi
+# Normally already checked by entrypoint.sh. A child image that starts supervisord
+# some other way still gets a refusal it can read, instead of arithmetic errors —
+# once a minute rather than in a tight loop: with startsecs=0 supervisord restarts
+# the wrapper at once and never gives up. Backgrounded so a stop is not delayed.
+if ! check_settings; then
+    sleep 60 &
+    wait $!
+    exit 1
+fi
 
 # ------------------------------------------------------------
 # 1. Ensure Laravel exists
@@ -89,6 +128,9 @@ run_horizon() {
 
     php "${APP_DIR}/artisan" horizon &
     child=$!
+    # A stop that arrived after the loop's check but before `child` was set found
+    # nothing to signal; pass it on now.
+    [ "$terminating" -eq 1 ] && kill -TERM "$child" 2>/dev/null
 
     while :; do
         wait "$child"
@@ -128,10 +170,15 @@ while [ "$terminating" -eq 0 ]; do
     log "Horizon exited (status ${status}) after ${ran_for}s; restarting in ${backoff}s."
 
     # Backgrounded so a stop signal interrupts the wait rather than sitting through it.
+    # The sleep is killed on the way out, so a shutdown leaves nothing behind.
     sleep "$backoff" &
-    wait $! 2>/dev/null
+    sleeper=$!
+    wait "$sleeper" 2>/dev/null
 
-    [ "$terminating" -eq 1 ] && break
+    if [ "$terminating" -eq 1 ]; then
+        kill "$sleeper" 2>/dev/null
+        break
+    fi
 
     backoff=$(( backoff * 2 ))
     [ "$backoff" -gt "$BACKOFF_MAX" ] && backoff="$BACKOFF_MAX"

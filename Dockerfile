@@ -104,6 +104,31 @@ RUN set -eux; \
 # coders below it has a plausible legitimate use, and silently breaking an app that
 # rasterises SVG is a worse trade than the residual risk. Block it here if no
 # consumer of this image needs it.
+
+# PHP security floor. The PPA publishes whatever 8.5.x is current, and a mirror lag,
+# a pinned snapshot or a stale builder cache could otherwise ship a release with
+# known vulnerabilities that a scanner may not yet flag. The build therefore asserts
+# the version itself, in BOTH SAPIs, rather than trusting the scanner to notice:
+#   - the same major.minor as PHP_VERSION (package names and paths stay `8.5`),
+#   - a stable release (PHP's own version string carries a suffix such as RC1 or
+#     -dev on a pre-release),
+#   - at least PHP_MIN_VERSION.
+# Raise PHP_MIN_VERSION when a PHP security release lands. Like the key fingerprint
+# above, it is a plain shell variable and not an ARG, so `--build-arg` cannot lower
+# it. .github/scripts/verify-image.sh reads this line to assert the same floor
+# against the running image.
+RUN set -eux; \
+    PHP_MIN_VERSION=8.5.12; \
+    stable="^${PHP_VERSION//./\\.}\\.[0-9]+\$"; \
+    cli="$(php${PHP_VERSION} -r 'echo PHP_VERSION;')"; \
+    fpm="$(php-fpm${PHP_VERSION} -v | awk 'NR == 1 { print $2 }')"; \
+    for v in "$cli" "$fpm"; do \
+        [[ "$v" =~ $stable ]] || { echo "PHP '$v' is not a stable ${PHP_VERSION}.x release" >&2; exit 1; }; \
+        dpkg --compare-versions "$v" ge "$PHP_MIN_VERSION" \
+            || { echo "PHP $v is below the security floor $PHP_MIN_VERSION" >&2; exit 1; }; \
+    done; \
+    [ "$cli" = "$fpm" ]
+
 # Composer
 RUN EXPECTED_CHECKSUM="$(curl -fsSL https://composer.github.io/installer.sig)" \
     && php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');" \
@@ -116,6 +141,7 @@ COPY conf/nginx/nginx.conf /etc/nginx/nginx.conf
 COPY conf/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY conf/php/custom-php.ini /etc/php/${PHP_VERSION}/fpm/conf.d/
 COPY conf/php/www.conf /etc/php/${PHP_VERSION}/fpm/pool.d/www.conf
+COPY conf/php/fpm-global.conf /etc/php/${PHP_VERSION}/fpm/pool.d/00-global.conf
 COPY conf/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
 COPY start-horizon-if-present.sh /usr/local/bin/start-horizon-if-present.sh
@@ -130,36 +156,80 @@ COPY entrypoint.sh /entrypoint.sh
 # that missed one produced an image where `/` served but the healthcheck 502'd,
 # which `nginx -t` happily accepts. The grep is the enforcement: an unsubstituted
 # placeholder fails the build rather than shipping.
+#
+# nginx's request-body limit is derived the same way, from custom-php.ini's
+# post_max_size: the two must agree (README "Upload limits"), and nginx cannot read
+# PHP's configuration at runtime, so the ini file is the one place the size is set.
 RUN set -eux; \
     chmod +x /usr/local/bin/start-horizon-if-present.sh /usr/local/bin/healthcheck.sh \
         /usr/local/bin/as-app /entrypoint.sh; \
-    sed -i "s/@PHP_VERSION@/${PHP_VERSION}/g" \
+    post_max_size="$(php -r 'echo parse_ini_file($argv[1])["post_max_size"];' \
+        /etc/php/${PHP_VERSION}/fpm/conf.d/custom-php.ini)"; \
+    [[ "$post_max_size" =~ ^[0-9]+[KMG]$ ]]; \
+    sed -i "s/@PHP_VERSION@/${PHP_VERSION}/g; s/@POST_MAX_SIZE@/${post_max_size}/g" \
         /etc/nginx/conf.d/default.conf \
         /etc/php/${PHP_VERSION}/fpm/pool.d/www.conf \
         /etc/supervisor/conf.d/supervisord.conf; \
-    ! grep -rq '@PHP_VERSION@' \
+    ! grep -rqE '@(PHP_VERSION|POST_MAX_SIZE)@' \
         /etc/nginx/conf.d/default.conf \
         /etc/php/${PHP_VERSION}/fpm/pool.d/www.conf \
-        /etc/supervisor/conf.d/supervisord.conf
+        /etc/supervisor/conf.d/supervisord.conf; \
+    # default.conf uses variables from conf.d/00-realip.conf, which entrypoint.sh
+    # renders from TRUSTED_PROXIES at start. Ship its unset rendering too, from the
+    # same function, so nginx's configuration is complete — and `nginx -t` passes —
+    # for anything that starts nginx without the entrypoint (a child image's build
+    # step, a `command:` override running supervisord directly).
+    bash -c '. /entrypoint.sh && TRUSTED_PROXIES= render_realip_config'
 
 # The privilege model (root masters, www-data workers, and why DS-0002 is accepted)
 # is recorded in .trivyignore, which downstream repos are pointed at.
 
-# Liveness for orchestrators. It follows what the container runs — the web stack is
-# probed through php-fpm's ping, any other command is its own PID 1. The reasoning
-# is in healthcheck.sh.
+# Docker's health status. It follows what the container runs — the web stack is
+# probed through php-fpm's ping on the APPLICATION pool, so it also turns red when
+# every worker is busy; any other command is its own PID 1. Docker itself only
+# REPORTS this status (a standalone container or a compose service is not restarted
+# for being unhealthy). The reasoning, and the separate liveness probe, are in
+# healthcheck.sh and README "Health".
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD ["/usr/local/bin/healthcheck.sh"]
 
 LABEL org.opencontainers.image.title="laravel-php" \
       org.opencontainers.image.description="Ubuntu 24.04 + nginx + PHP ${PHP_VERSION}-FPM + Horizon for Laravel APIs; web/app services run as www-data." \
-      org.opencontainers.image.source="https://github.com/jaylordibe/docker-laravel-php"
+      org.opencontainers.image.source="https://github.com/jaylordibe/docker-laravel-php" \
+      org.opencontainers.image.version="${PHP_VERSION}"
+
+# Provenance, supplied by build.sh and CI. Declared after every RUN and COPY, so a
+# value that changes on every build cannot invalidate a filesystem layer. `unknown`
+# means the image was built some other way. The exact PHP and package versions are
+# not labels — they are only known after apt has run; CI's release record captures
+# them from the built image.
+ARG VCS_REF=unknown
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
 
 # Whether the web stack's supervisord also runs Horizon. On by default so a single
 # container is a complete application; a deployment that runs Horizon as its own
 # service sets it to false on the web service. This line is the only default —
 # supervisord.conf reads it and entrypoint.sh only validates it.
 ENV HORIZON_ENABLED=true
+
+# php-fpm pool sizing and slow-request tracing, per deployment. These lines are the
+# only defaults: conf/php/www.conf reads them through php-fpm's ${VAR} expansion and
+# entrypoint.sh validates them before anything starts. The defaults are the values
+# this image has always shipped; size them to YOUR container (README "Sizing").
+# PHP_FPM_SLOWLOG_TIMEOUT is in seconds; 0 turns slow-request logging off.
+ENV PHP_FPM_PM_MAX_CHILDREN=20 \
+    PHP_FPM_PM_START_SERVERS=4 \
+    PHP_FPM_PM_MIN_SPARE_SERVERS=2 \
+    PHP_FPM_PM_MAX_SPARE_SERVERS=8 \
+    PHP_FPM_PM_MAX_REQUESTS=500 \
+    PHP_FPM_SLOWLOG_TIMEOUT=5
+
+# Every command — the web stack, `php artisan ...` passed as the container command,
+# and `docker exec` — starts in the application root, so relative paths such as
+# `artisan` resolve without a child image having to set this.
+WORKDIR /var/www/html
 
 # entrypoint.sh prepares the container, then runs the command: the web stack by
 # default, or whatever command a service passes, as www-data. See its header.

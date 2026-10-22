@@ -23,6 +23,20 @@ IMAGE_TAG="$(git rev-parse --abbrev-ref HEAD)"
 IMAGE="laravel-php:${IMAGE_TAG}-local"
 
 # --pull re-resolves `FROM ubuntu:24.04`, so a local build sees the same base CI does.
-docker build --pull -t "$IMAGE" .
+# --no-cache makes `apt-get upgrade` and the PHP install actually run again, as they
+# do in CI: a cached package layer would otherwise give a "security rebuild" the same
+# packages as the last one (the reasoning is in build.yml's header). For quick
+# iteration on configuration, run `docker build` directly instead.
+#
+# The revision label records the commit; with uncommitted changes it is marked
+# `-dirty` (untracked files included), because the image then contains code no
+# commit has.
+VCS_REF="$(git rev-parse HEAD)"
+[ -z "$(git status --porcelain)" ] || VCS_REF="${VCS_REF}-dirty"
+
+docker build --pull --no-cache \
+    --build-arg VCS_REF="$VCS_REF" \
+    --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    -t "$IMAGE" .
 
 echo "Built ${IMAGE}"

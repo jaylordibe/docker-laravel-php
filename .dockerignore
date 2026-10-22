@@ -9,3 +9,5 @@
 tasks
 README.md
 build.sh
+examples
+.shellcheckrc
