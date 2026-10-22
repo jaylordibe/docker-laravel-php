@@ -60,12 +60,24 @@ drun() { docker run ${platform_args[@]+"${platform_args[@]}"} "$@"; }
 # pulled earlier for another architecture would otherwise be inspected (and, with
 # the classic image store, run) in its place. A local-only build cannot be pulled,
 # so it is accepted when its architecture already matches.
+#
+# A registry ref is narrowed to that platform's own manifest digest first. Pulling an
+# INDEX digest for a second platform fails ("cannot overwrite digest") once another
+# platform of the same index is local, which is exactly the state after CI's amd64
+# verification.
 if [ -n "$PLATFORM" ]; then
-    if ! docker pull -q --platform "$PLATFORM" "$IMAGE" >/dev/null 2>&1; then
-        actual="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE" 2>/dev/null || true)"
-        [ "$actual" = "$PLATFORM" ] \
-            || fail "cannot get a ${PLATFORM} image for ${IMAGE} (local copy: ${actual:-none})"
+    manifest="$(docker buildx imagetools inspect \
+        --format '{{range .Manifest.Manifests}}{{if .Platform}}{{.Platform.OS}}/{{.Platform.Architecture}} {{.Digest}}{{"\n"}}{{end}}{{end}}' \
+        "$IMAGE" 2>/dev/null | awk -v p="$PLATFORM" '$1 == p { print $2; exit }' || true)"
+    if [ -n "$manifest" ]; then
+        name="${IMAGE%@*}"
+        case "${name##*/}" in *:*) name="${name%:*}" ;; esac
+        IMAGE="${name}@${manifest}"
+        echo "    ${PLATFORM} manifest: ${IMAGE}"
+        docker pull -q --platform "$PLATFORM" "$IMAGE" >/dev/null || fail "cannot pull ${IMAGE}"
     fi
+    actual="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE" 2>/dev/null || true)"
+    [ "$actual" = "$PLATFORM" ] || fail "no ${PLATFORM} image for ${IMAGE} (local copy: ${actual:-none})"
 elif ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker pull -q "$IMAGE" >/dev/null
 fi
