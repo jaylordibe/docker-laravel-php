@@ -69,7 +69,7 @@ against your deployment before accepting it.
 | **PHP 8.5.12 or newer is required**; the build fails otherwise | Nobody at runtime. A build that cannot get 8.5.12+ from the PPA now fails instead of publishing an older PHP. |
 | **`WORKDIR /var/www/html`** (was `/`) | A child Dockerfile with no `WORKDIR` of its own whose `COPY`/`RUN` used paths relative to `/` now resolves them against `/var/www/html`. Set your own `WORKDIR` or use absolute paths. Commands such as `docker run <image> php artisan migrate` now work without one. |
 | **Forwarded headers are filtered when `TRUSTED_PROXIES` is set** | X-Forwarded-Proto/Host/Port/Prefix now reach PHP only from a listed proxy, and X-Forwarded-For/Forwarded never do (nginx has already put the client in `REMOTE_ADDR`). With `TRUSTED_PROXIES` **unset** nothing changes. If you set it, configure Laravel as in [Trusted proxies](#trusted-proxies) — this fixes a case where `trustProxies(at: '*')` returned a client-supplied IP. |
-| `TRUSTED_PROXIES` is validated | Each entry must be an IP, a CIDR or a hostname (hostnames are resolved once, at start, as nginx did before). A `/0` network or anything else stops the container with a message. Loopback is still skipped with a message — and a value with **only** loopback in it now filters forwarded headers (none pass) instead of passing them all through. One entry per line works as well as spaces (also for `EXTRA_WRITABLE_PATHS`). |
+| `TRUSTED_PROXIES` is validated | Each entry must be an IP, a CIDR or a hostname (hostnames are resolved once, at start, as nginx did before). A `/0` network or anything else stops the container with a message. Loopback is still skipped with a message — and a value with **only** loopback in it now filters forwarded headers (none pass) instead of passing them all through. Entries may be separated by commas (the form Laravel reads), spaces or line breaks; `EXTRA_WRITABLE_PATHS` takes spaces or line breaks. |
 | **Graceful shutdown now drains**: nginx stops before php-fpm, nginx waits up to 30s for in-flight requests, php-fpm then up to 10s | A stop used to cut in-flight requests off with a 502 within about a second. Give the web service a stop grace period of **at least 60s** (plus your longest Horizon job if Horizon runs in the same container), or the platform SIGKILLs part-way. |
 | `request_terminate_timeout_track_finished = yes` | Work after the response — terminable middleware, `dispatchAfterResponse()` jobs — is now killed with the request at 120s instead of running unbounded. Move anything longer onto the queue. |
 | php-fpm status has its own listener | `/fpm-status` on `127.0.0.1:8080` now answers even when every worker is busy. `/fpm-ping` is unchanged and still reflects saturation. New: `healthcheck.sh liveness`. |
@@ -261,7 +261,7 @@ nginx and php-fpm, so it is not picking up new jobs while the web side drains.
 | Variable | Default | Meaning |
 |---|---|---|
 | `HORIZON_ENABLED` | `true` | Whether the web stack starts Horizon. Set `false` on the web service when Horizon runs as its own service. Only `true`/`false` are accepted. |
-| `TRUSTED_PROXIES` | *(empty)* | Space-separated addresses, CIDRs or hostnames allowed to set the client IP via `X-Forwarded-For`. **Empty means no proxy is trusted** and `$remote_addr` is the true peer. Loopback is refused even if listed. |
+| `TRUSTED_PROXIES` | *(empty)* | Comma-separated addresses, CIDRs or hostnames (spaces work too) allowed to set the client IP via `X-Forwarded-For`. **Empty means no proxy is trusted** and `$remote_addr` is the true peer. Loopback is refused even if listed. |
 | `EXTRA_WRITABLE_PATHS` | *(empty)* | Space-separated extra paths to give `www-data` at start, alongside `storage/` and `bootstrap/cache`. Use it for anything queue jobs write to — `public/uploads`, a custom disk root, a mounted export directory — since Horizon no longer runs as root. Paths, not glob patterns. |
 | `PHP_FPM_PM_MAX_CHILDREN` | `20` | Most requests PHP executes at once. See [Sizing](#sizing). |
 | `PHP_FPM_PM_START_SERVERS` | `4` | Workers started with the pool. |
@@ -422,7 +422,7 @@ for connections from an address in `TRUSTED_PROXIES` (empty by default), taking 
 entry that is not itself a listed proxy.
 
     TRUSTED_PROXIES="10.0.1.5"            # the edge, by address
-    TRUSTED_PROXIES="10.0.1.0/24 10.0.2.7"
+    TRUSTED_PROXIES="10.0.1.0/24,10.0.2.7" # comma-separated, as Laravel reads it; spaces work too
     TRUSTED_PROXIES="traefik"             # a hostname, resolved once at start
 
 A forwarded header is a **claim made by whoever connected**, not evidence that a trusted proxy

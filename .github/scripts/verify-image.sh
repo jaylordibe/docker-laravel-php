@@ -439,6 +439,7 @@ expect_refusal HORIZON_DEPENDENCY_TIMEOUT -e HORIZON_DEPENDENCY_TIMEOUT=2m "$IMA
 expect_refusal TRUSTED_PROXIES -e TRUSTED_PROXIES=0.0.0.0/0 "$IMAGE"
 expect_refusal TRUSTED_PROXIES -e TRUSTED_PROXIES=0.0.0.0/00 "$IMAGE"
 expect_refusal TRUSTED_PROXIES -e 'TRUSTED_PROXIES=10.0.0.1;include' "$IMAGE"
+expect_refusal TRUSTED_PROXIES -e 'TRUSTED_PROXIES=10.0.0.1,0.0.0.0/0' "$IMAGE"
 # Anything php-fpm itself rejects, including a broken mounted pool file.
 expect_refusal "php-fpm rejected" --entrypoint sh "$IMAGE" -c '
     printf "[www]\npm.max_children = banana\n" > /etc/php/${PHP_VERSION}/fpm/pool.d/zz-broken.conf
@@ -670,9 +671,10 @@ for key in HTTP_X_FORWARDED_FOR HTTP_FORWARDED HTTP_X_FORWARDED_PROTO HTTP_X_FOR
     expect_server "$dump" "$key" "(absent)"
 done
 docker rm -f "$WEB" >/dev/null
-# This client IS the configured proxy: the client address comes from the rightmost
-# untrusted X-Forwarded-For entry, and the chain is not passed on to be re-resolved.
-start_web --network "$NET" -e HORIZON_ENABLED=false -e TRUSTED_PROXIES="$CLIENT_IP"
+# This client IS a configured proxy (listed second, comma-separated): the client
+# address comes from the rightmost untrusted X-Forwarded-For entry, and the chain is
+# not passed on to be re-resolved.
+start_web --network "$NET" -e HORIZON_ENABLED=false -e TRUSTED_PROXIES="192.0.2.10,${CLIENT_IP}"
 dump="$(dump_from_client)"
 expect_server "$dump" REMOTE_ADDR 1.2.3.4
 expect_server "$dump" HTTP_X_FORWARDED_FOR "(absent)"

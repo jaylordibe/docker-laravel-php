@@ -91,7 +91,10 @@ ensure_writable() {
 # So it is opt-in. Set it to the edge proxy's actual address:
 #
 #     TRUSTED_PROXIES="10.0.1.5"
-#     TRUSTED_PROXIES="10.0.1.0/24 192.168.1.7"
+#     TRUSTED_PROXIES="10.0.1.0/24,192.168.1.7"
+#
+# Entries are comma-separated, as Laravel reads the same variable;
+# spaces separate them too, so a list written for an earlier image still works.
 #
 # Set: realip resolves the client from X-Forwarded-For (skipping listed proxies from
 # the right), and only a connection FROM a listed proxy may pass X-Forwarded-Proto/
@@ -112,8 +115,9 @@ render_realip_config() {
     local -a entries=() proxies=() resolved=()
     local realip_conf=/etc/nginx/conf.d/00-realip.conf
 
-    read -r -d '' -a entries <<< "${TRUSTED_PROXIES:-}" || true
+    IFS=$', \t\n' read -r -d '' -a entries <<< "${TRUSTED_PROXIES:-}" || true
     for entry in ${entries[@]+"${entries[@]}"}; do
+        [ -n "$entry" ] || continue  # `a,,b` or a trailing comma
         # IPv4 is digits and dots; IPv6 always has a colon. A name made only of hex
         # letters (`cafe`) is a hostname, not an address.
         # The prefix length is plain decimal, so `/00` cannot slip past the /0 check.
