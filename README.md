@@ -1,13 +1,19 @@
-# DOCKER + NGINX + LARAVEL + PHP 8.5
+# DOCKER + NGINX + LARAVEL + PHP
 
-Base image for Laravel APIs: Ubuntu 24.04 + nginx + PHP-FPM + Horizon under supervisord.
+Base image for Laravel APIs: the [official PHP image](https://hub.docker.com/_/php)
+(`php:<line>-fpm-trixie`, Debian 13) + nginx + PHP-FPM + Horizon under supervisord, with
+the extensions a Laravel application needs compiled in and a production PHP configuration.
 Published as `jaylordibe/laravel-php`.
 
 | Tag | What it is |
 |---|---|
-| `8.5` | The current image. Rebuilt every week and on every change, so it carries the latest OS security updates. |
-| `8.5-YYYYMMDD` | The `8.5` image as built on that day. |
-| `8.4`, `8.3`, `8.0` | Frozen: no longer rebuilt, so they collect unpatched CVEs. Use them only while you move to `8.5`. |
+| `8.5`, `8.4`, `8.3` | One image per PHP line, all built from `main`. Rebuilt every week and on every change, so each carries the latest PHP patch release and OS security updates. |
+| `8.5-YYYYMMDD`, `8.4-YYYYMMDD`, `8.3-YYYYMMDD` | That line's image as built on that day. |
+| `8.4-legacy`, `8.3-legacy` | The last `8.4` and `8.3` images built on Ubuntu from the old version branches, kept unchanged for anyone not yet ready to move. Never rebuilt, so they collect unpatched CVEs. |
+| `8.0` | Frozen: no longer rebuilt, so it collects unpatched CVEs. |
+
+The three lines are the same image apart from PHP: same extensions, same configuration, same
+behaviour.
 
 What changed, and what to do about it, is in [CHANGELOG.md](CHANGELOG.md). How the image is
 built, published and released is in [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -64,15 +70,15 @@ a command when it execs `/entrypoint.sh`. With nothing to run, the entrypoint st
 with an error instead of guessing.
 
 **Pin it by digest** in anything you deploy — `jaylordibe/laravel-php:8.5@sha256:…` —
-and let Dependabot or Renovate propose the bumps. `8.5` moves on every rebuild, so an
+and let Dependabot or Renovate propose the bumps. A line tag moves on every rebuild, so an
 unpinned `FROM` makes the same commit build a different image tomorrow.
 
 ## Staying current
 
-`FROM ubuntu:24.04` is a snapshot: an image built once and never rebuilt collects HIGH CVEs
-(openssl, nginx, ...) that show up in the image scan of every application built on it. So `8.5`
-is rebuilt every Monday and on every change, and that only helps an application that picks
-the rebuild up:
+An image built once and never rebuilt collects HIGH CVEs (openssl, nginx, ...) that show up
+in the image scan of every application built on it. So every line is rebuilt every Monday,
+whenever the official PHP image publishes a patch release, and on every change — and that
+only helps an application that picks the rebuild up:
 
 - **Pin by digest** (`jaylordibe/laravel-php:8.5@sha256:…`) and let Dependabot or Renovate
   propose the bumps, as [Running it](#running-it) says.
@@ -198,14 +204,16 @@ They are read by php-fpm's master only; application code does not see them.
 
 To replace the pool settings wholesale instead, mount a file — it wins over the variables:
 
-    # /etc/php/8.5/fpm/pool.d/zz-override.conf
+    # /usr/local/etc/php-fpm.d/zz-override.conf
     [www]
     pm.max_children = 8
+
+Where every other PHP setting lives is in [PHP configuration](#php-configuration).
 
 ## Sizing
 
 `pm.max_children` is how many requests PHP executes at once; the next one waits in php-fpm's
-listen queue. The image default is 20 (the Debian package's is 5). **Neither is a
+listen queue. The image default is 20 (PHP's is 5). **Neither is a
 recommendation** — the right number depends on this container's memory limit, what else runs in
 it, and how much memory *your* application's workers actually use. Set it with
 `PHP_FPM_PM_MAX_CHILDREN` per deployment;
@@ -255,7 +263,7 @@ Three limits, governing three different things — raise the right one:
 
 | Limit | Value | Governs | When it fires |
 |---|---|---|---|
-| `max_execution_time` (`custom-php.ini`) | 30s | **CPU time** the PHP process consumes. Time spent waiting — on the database, an HTTP call, Redis, `sleep()` — does not count. | A fatal "Maximum execution time exceeded" inside PHP. |
+| `max_execution_time` (`fpm-php.ini`) | 30s | **CPU time** the PHP process consumes. Time spent waiting — on the database, an HTTP call, Redis, `sleep()` — does not count. | A fatal "Maximum execution time exceeded" inside PHP. |
 | `fastcgi_read_timeout` (`default.conf`) | 60s | How long **nginx** waits between reads of PHP's response — for a script that sends nothing until it is done, the whole run. | nginx answers **504**. PHP is **not** stopped; the worker keeps running. |
 | `request_terminate_timeout` (`www.conf`) | 120s | **Wall clock** a worker may spend on one request, including after-response work (`track_finished`). | php-fpm kills the worker. This is what frees it after a 504. |
 
@@ -312,8 +320,8 @@ requests arrive (a Kubernetes `preStop` sleep of a few seconds covers endpoint p
 
 | Limit | Value | Applies to |
 |---|---|---|
-| `upload_max_filesize` (`custom-php.ini`) | 200M | **each** uploaded file |
-| `post_max_size` (`custom-php.ini`) | 220M | the **whole** request body: every file, every field, and the multipart encoding |
+| `upload_max_filesize` (`fpm-php.ini`) | 200M | **each** uploaded file |
+| `post_max_size` (`fpm-php.ini`) | 220M | the **whole** request body: every file, every field, and the multipart encoding |
 | `client_max_body_size` (nginx) | = `post_max_size` | the whole request body, checked before PHP sees it |
 
 nginx's limit is **generated from `post_max_size` at build time**, so they cannot drift; change
@@ -381,12 +389,73 @@ stops the container at start with a clear message rather than leaving nginx cras
 If every entry is skipped, forwarded headers are still filtered (none pass), not passed
 through: setting `TRUSTED_PROXIES` always means "filter".
 
+## PHP configuration
+
+PHP reads its configuration from `$PHP_INI_DIR` (`/usr/local/etc/php`), as in the official
+image. The Ubuntu paths of earlier images (`/etc/php/<line>/…`) are not read: any file found
+under `/etc/php` stops the container at start with a message pointing here, rather than
+being silently ignored.
+
+| File | Read by | What it holds |
+|---|---|---|
+| `php.ini` | php-fpm | PHP's `php.ini-production`, then `conf/php/fpm-php.ini` (time, memory and upload limits) |
+| `php-cli.ini` | the CLI (artisan, Horizon) | PHP's `php.ini-production`, then `conf/php/cli-php.ini` (no memory or time limit) |
+| `conf.d/00-laravel-php.ini` | both | `conf/php/custom-php.ini`: no `X-Powered-By`, errors to stderr and never to the client, session cookie hardening, OPcache sizing |
+| `conf.d/docker-php-ext-*.ini` | both | one per compiled extension |
+| `/usr/local/etc/php-fpm.d/00-global.conf`, `www.conf` | php-fpm | this image's global settings and its only pool |
+
+**To change a setting**, add a file to `conf.d` that sorts after the image's, e.g.
+`$PHP_INI_DIR/conf.d/zz-app.ini` — in a child Dockerfile with `COPY`, or mounted. It applies
+to php-fpm and the CLI alike. For a setting meant for php-fpm only — a lower
+`memory_limit` that must not also cap artisan and Horizon — use a pool file instead,
+`/usr/local/etc/php-fpm.d/zz-app.conf`:
+
+    [www]
+    php_value[memory_limit] = 256M
+
+`php_value` behaves like an ini file (the application may still raise it with
+`ini_set()`); `php_admin_value` locks it. A php-fpm pool setting goes in
+`/usr/local/etc/php-fpm.d/zz-override.conf`; the `PHP_FPM_PM_*` variables cover the
+common ones without a file.
+
+The production baseline is PHP's own: assertions are not compiled in, exception traces carry no
+argument values, and `$_ENV` is empty (`variables_order = GPCS`; Laravel reads its
+environment through `getenv()`). php-fpm workers start with a cleared environment
+(`clear_env = yes`), so a variable set on the container — a database password meant for
+the entrypoint — is not readable by request-serving code; Laravel reads its configuration
+from `.env` or a cached config, not from the process environment of a php-fpm worker.
+
+OPcache revalidates file timestamps, so an edit to a bind-mounted file is served within
+two seconds with no restart. A production image built from this one can turn that off
+(`opcache.validate_timestamps = 0` in its own `conf.d` file), since its code never changes.
+
+**Extensions.** bcmath, bz2, calendar, exif, ffi, ftp, gd (FreeType, JPEG, PNG, WebP,
+AVIF, XPM), gettext, gmp, igbinary, imagick, intl, mysqli, opcache, pcntl, pdo_mysql,
+pdo_pgsql, pdo_sqlite, pgsql, redis (igbinary serializer; lzf, zstd and lz4
+compression), shmop, sockets, sysvmsg, sysvsem, sysvshm, xsl and zip, plus everything the
+official image builds in (ctype, curl, dom, fileinfo, mbstring, openssl, sodium, …). To add
+one in a child image, the official image's own tools are there; the compiler is not, so
+install it for the build and remove it in the same layer:
+
+```dockerfile
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends $PHPIZE_DEPS \
+ && pecl install <extension> && docker-php-ext-enable <extension> \
+ && apt-get purge -y --auto-remove $PHPIZE_DEPS \
+ && rm -rf /var/lib/apt/lists/*
+```
+
+`php`, `php<line>` (`/usr/bin`) and `php-fpm<line>` (`/usr/sbin`) still resolve, for
+scripts written against earlier images; `php` and `php-fpm` on `PATH` are the official
+image's.
+
 ## ImageMagick
 
-The PHP `imagick` extension is installed; the `imagemagick` command-line tools (`convert`,
+The PHP `imagick` extension is installed, built against Debian's ImageMagick 7; the `imagemagick` command-line tools (`convert`,
 `magick`) are not, so `exec()` or `shell_exec()` calls to them fail. The ImageMagick policy
 denies the PS, PS2, PS3, EPS, PDF, XPS, MSL, MVG, TEXT, SHOW, WIN and PLT coders, so `Imagick`
-cannot read or write those formats. SVG still works.
+cannot read or write those formats. No SVG coder is installed, so SVG cannot be read either
+(this was already so in the Ubuntu images); rasterise SVGs before they reach `Imagick`.
 
 ## Privilege model
 

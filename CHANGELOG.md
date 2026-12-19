@@ -1,12 +1,31 @@
 # Changelog
 
-What changed in `jaylordibe/laravel-php:8.5` that a consumer has to know about, newest first.
+What changed in `jaylordibe/laravel-php` that a consumer has to know about, newest first.
 The weekly rebuilds that only bring OS and PHP security updates are not listed.
 
-A change reaches a container when it is **re-created from a freshly pulled `8.5`**
+A change reaches a container when it is **re-created from a freshly pulled image**
 (`compose pull && up`, a rescheduled pod); a plain restart keeps the image it already has. A
 deployment pinned by digest gets it only when it accepts the digest bump, so check each row
 against your deployment before accepting one.
+
+## 2026-12-19
+
+Every line is now built on the official `php:<line>-fpm-trixie` image (Debian 13) instead of
+Ubuntu 24.04 with Ondřej Surý's packages. The entrypoint, supervisord, nginx, `as-app`,
+`HORIZON_ENABLED`, every environment variable and the web root are unchanged.
+
+| Change | What to do |
+|---|---|
+| **PHP's configuration moved to `$PHP_INI_DIR`** (`/usr/local/etc/php`); pool files to `/usr/local/etc/php-fpm.d/` | Any file a child Dockerfile or mount puts under `/etc/php/` now stops the container at start with a message — it is never silently ignored. Move it: an ini file that applied to both SAPIs (`cli/conf.d` and `fpm/conf.d`) goes to `$PHP_INI_DIR/conf.d/`, which both read; a php-fpm-only setting (`fpm/conf.d`, `fpm/php.ini`) goes in a pool file, `/usr/local/etc/php-fpm.d/zz-app.conf`, under a `[www]` line, as `php_value[memory_limit] = 256M` — in `conf.d` it would also limit artisan and Horizon; a pool file (`fpm/pool.d`) goes to `/usr/local/etc/php-fpm.d/`. See [PHP configuration](README.md#php-configuration). |
+| The OS is **Debian 13** (was Ubuntu 24.04) | A child Dockerfile that installs packages by Ubuntu-only names, or reads `/etc/lsb-release`, must use the Debian equivalents. `apt-get` itself is unchanged. `gpg` is no longer installed (install `gnupg` to add an apt repository) and the Ubuntu `ubuntu` user (uid 1000) does not exist. |
+| The image declares `EXPOSE 80` and, inherited from the official image, `EXPOSE 9000` (it declared none before) | Nothing listens on 9000. nginx-proxy without `VIRTUAL_PORT` uses 80 when several ports are exposed, so it routes as before; `docker run -P` now also publishes 9000, where nothing answers. Publish 80 explicitly. |
+| PHP's own binaries are `/usr/local/bin/php` and `/usr/local/sbin/php-fpm` | `php`, `php<line>` and `php-fpm<line>` still resolve. `phpenmod`/`phpdismod` are gone: use `docker-php-ext-enable` or a `conf.d` file. |
+| php-fpm clears its workers' environment (`clear_env = yes`, now explicit) | Unchanged from the Ubuntu images. Container variables are not visible to request-serving PHP; Laravel reads `.env` or its cached config. |
+| The image stop signal is **SIGTERM** (the official image's is SIGQUIT) | Nothing to do: `docker stop` drains Horizon and the web stack as before. A platform that overrides the stop signal should send SIGTERM. |
+| ImageMagick is **7** (was 6) | `Imagick` and the hardened policy are unchanged; the policy lives in `/etc/ImageMagick-7/`. |
+| Every extension the images had is still there, built the same way (redis with the igbinary serializer and lzf, zstd and lz4 compression). New: `pdo_sqlite` and `sqlite3` in every line, and `bz2` in 8.5 | Nothing to do. |
+| **8.4 and 8.3 are built from `main`** and match `8.5` | Moving from the Ubuntu `8.4`/`8.3` (8.4.10, 8.3.16) brings **every row of this changelog** at once, back to 2026-08-11 — read them all; the ones that change behaviour are commands passed to the container now running, Horizon as `www-data`, `pm.max_children` 5 → 20 and the 120s request limit. Beyond those: **Node, npm, Yarn and redis-server are no longer in the image** — install Node in your own build stage and run Redis as its own service; `wget`, `nano`, `php-cgi`, the compiler toolchain (`gcc`, `make`) and `/etc/nginx/dhparam.pem` are gone; Horizon logs to the container output instead of `storage/logs/horizon.log`; uploads go up to 200M per file and 220M per request (were 100M and 120M). PHP moves to the current patch release. The previous images stay available, unchanged and never rebuilt, as `8.4-legacy` and `8.3-legacy`. |
+| The image is larger: about 680 MB uncompressed on arm64 (the Ubuntu `8.5` was about 300 MB) | The official PHP image is about 520 MB of that: it keeps a compiler toolchain and PHP's headers so extensions can be built on it, and a layer built on top cannot remove bytes from the layers below. Plan registry storage and cold-pull time accordingly. |
 
 ## 2026-10-24
 

@@ -2,12 +2,13 @@
 # a trailing comment: a tag can be moved to other code, a SHA cannot. Dependabot
 # proposes each new release as a pull request that bumps both.
 #
-# It maintains `main`, the current image. A frozen version branch takes no routine
-# updates, like the rest of that line.
-#
-# The Dockerfile's `FROM ubuntu:24.04` is deliberately not pinned or bumped here: the
-# image's update model is rebuilding on the current 24.04 and running
-# `apt-get upgrade` (see CONTRIBUTING.md "Rebuild cadence").
+# Each PHP line's official base image is pinned by digest in the Dockerfile
+# (`FROM php:8.5-fpm-trixie@sha256:… AS php-8.5`). Dependabot proposes the new digest
+# when the official image publishes a PHP patch release or a Debian rebuild; the pull
+# request runs the full build and verification for every line before it can merge.
+# A move to another PHP line (8.5 to 8.6) is never proposed: that is a new stage with
+# its own floor, added by hand (CONTRIBUTING.md "PHP upgrade checklist"), and
+# .github/scripts/php-lines.sh fails a stage whose tag leaves its line.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -15,8 +16,23 @@ updates:
     schedule:
       interval: weekly
     # One pull request for all action updates: each merge into `main` rebuilds and
-    # publishes a new digest, so one merge instead of several.
+    # publishes new digests, so one merge instead of several.
     groups:
       github-actions:
         patterns:
           - "*"
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: php
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+    # The lines' bases together, for the same one-merge reason.
+    groups:
+      php:
+        patterns:
+          - php

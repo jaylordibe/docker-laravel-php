@@ -13,6 +13,7 @@
 #                                                              and a booting web stack —
 #                                                              for an emulated architecture
 #     PLATFORM=linux/arm64 ...                                 run that platform's image
+#     PHP_LINE=8.4 ...                                         assert the image is that line
 #
 # Called by .github/workflows/build.yml against the exact digest it is about to
 # publish, and runnable as-is against a local `./build.sh` result. Uses only docker
@@ -23,7 +24,7 @@
 # command start the long-running web stack instead must fail here in seconds, not
 # hang the job until the workflow timeout with no diagnosis. Every container and
 # network this script creates carries its PID in the name and is removed on exit,
-# however it exits.
+# however it exits, and so is the host directory the live-reload check mounts.
 set -euo pipefail
 
 IMAGE="${1:?usage: $0 <image>}"
@@ -32,6 +33,8 @@ PLATFORM="${PLATFORM:-}"
 PREFIX="verify-$$"
 WEB="${PREFIX}-web"
 NET="${PREFIX}-net"
+EXPECTED_LINE="${PHP_LINE:-}"
+MOUNT_DIR=""
 ONESHOT_SECONDS=60
 # Generous: under QEMU emulation the web stack takes several times longer to boot.
 READY_SECONDS=90
@@ -44,6 +47,7 @@ cleanup() {
     # shellcheck disable=SC2086 # one container ID per word
     [ -z "$ids" ] || docker rm -f $ids >/dev/null 2>&1 || true
     docker network rm "$NET" >/dev/null 2>&1 || true
+    [ -z "$MOUNT_DIR" ] || rm -rf "$MOUNT_DIR"
 }
 trap cleanup EXIT
 
@@ -63,8 +67,8 @@ drun() { docker run ${platform_args[@]+"${platform_args[@]}"} "$@"; }
 #
 # A registry ref is narrowed to that platform's own manifest digest first. Pulling an
 # INDEX digest for a second platform fails ("cannot overwrite digest") once another
-# platform of the same index is local, which is exactly the state after CI's amd64
-# verification.
+# platform of the same index is local, as it is after verifying another architecture
+# of the same image on one machine.
 if [ -n "$PLATFORM" ]; then
     manifest="$(docker buildx imagetools inspect \
         --format '{{range .Manifest.Manifests}}{{if .Platform}}{{.Platform.OS}}/{{.Platform.Architecture}} {{.Digest}}{{"\n"}}{{end}}{{end}}' \
@@ -82,15 +86,21 @@ elif ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker pull -q "$IMAGE" >/dev/null
 fi
 
-# The security floor is written once, in the Dockerfile next to the build-time
-# assertion; this asserts the same floor against the image as it actually runs.
-DOCKERFILE="$(cd "$(dirname "$0")/../.." && pwd)/Dockerfile"
-PHP_MIN_VERSION="$(sed -n 's/^ *PHP_MIN_VERSION=\([0-9][0-9.]*\);.*/\1/p' "$DOCKERFILE")"
-[ -n "$PHP_MIN_VERSION" ] && [ "$(printf '%s\n' "$PHP_MIN_VERSION" | wc -l)" -eq 1 ] \
-    || fail "could not read exactly one PHP_MIN_VERSION from $DOCKERFILE"
+# The image's line. CI passes the line it built (PHP_LINE), and the image must BE
+# that line: trusting the image's own environment alone would let an image of one
+# line pass as another's.
 PHP_VERSION="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" \
     | sed -n 's/^PHP_VERSION=//p')"
-[ -n "$PHP_VERSION" ] || fail "the image has no PHP_VERSION in its environment"
+[[ "$PHP_VERSION" =~ ^[0-9]+\.[0-9]+$ ]] || fail "the image's PHP_VERSION is '${PHP_VERSION}', not a major.minor line"
+[ -z "$EXPECTED_LINE" ] || [ "$PHP_VERSION" = "$EXPECTED_LINE" ] \
+    || fail "the image is PHP line ${PHP_VERSION}, not the expected ${EXPECTED_LINE}"
+
+# The security floor is written once per line, in the Dockerfile next to the
+# build-time assertion; this asserts the same floor against the image as it runs.
+DOCKERFILE="$(cd "$(dirname "$0")/../.." && pwd)/Dockerfile"
+PHP_MIN_VERSION="$(sed -n "s/^ *${PHP_VERSION//./\\.}) PHP_MIN_VERSION=\([0-9][0-9.]*\) ;;.*/\1/p" "$DOCKERFILE")"
+[ -n "$PHP_MIN_VERSION" ] && [ "$(printf '%s\n' "$PHP_MIN_VERSION" | wc -l)" -eq 1 ] \
+    || fail "could not read exactly one PHP_MIN_VERSION for ${PHP_VERSION} from $DOCKERFILE"
 
 # Runs a container to completion within ONESHOT_SECONDS. Its stdout and stderr are
 # passed through; its exit code is returned, or 124 when it was still running at the
@@ -183,7 +193,7 @@ horizon_status() {
 
 # One php-fpm setting as php-fpm itself resolves it (`-tt` dumps the parsed config).
 fpm_setting() {
-    docker exec "$1" sh -c 'php-fpm${PHP_VERSION} -tt 2>&1' \
+    docker exec "$1" sh -c 'php-fpm -tt 2>&1' \
         | sed -n "s/.*NOTICE: [[:space:]]*$2 = //p" | head -1
 }
 
@@ -195,9 +205,24 @@ echo "version=", PHP_VERSION, "\n";
 echo "extra=", PHP_EXTRA_VERSION, "\n";
 echo "sapi=", PHP_SAPI, "\n";
 echo "extensions=", implode(",", array_merge(get_loaded_extensions(), get_loaded_extensions(true))), "\n";
-foreach (["memory_limit", "max_execution_time", "upload_max_filesize", "post_max_size", "opcache.enable"] as $k) {
+foreach (["memory_limit", "max_execution_time", "upload_max_filesize", "post_max_size", "opcache.enable",
+          "zend.assertions", "zend.exception_ignore_args", "variables_order", "expose_php",
+          "display_errors", "short_open_tag", "opcache.validate_timestamps"] as $k) {
     echo $k, "=", ini_get($k), "\n";
-}'
+}
+$r = new ReflectionExtension("redis");
+echo "redis_serializers=", implode(",", array_filter(["igbinary"], fn ($s) => defined("Redis::SERIALIZER_" . strtoupper($s)))), "\n";
+echo "redis_compression=", implode(",", array_filter(["lzf", "zstd", "lz4"], fn ($c) => defined("Redis::COMPRESSION_" . strtoupper($c)))), "\n";
+$gd = gd_info();
+echo "gd=", implode(",", array_keys(array_filter([
+    "freetype" => $gd["FreeType Support"], "jpeg" => $gd["JPEG Support"], "png" => $gd["PNG Support"],
+    "webp" => $gd["WebP Support"], "avif" => $gd["AVIF Support"], "xpm" => $gd["XPM Support"]]))), "\n";
+foreach (["MSL", "MVG", "PS", "PDF", "XPS"] as $coder) {
+    try { (new Imagick())->readImage(strtolower($coder) . ":/dev/null"); $result = "read"; }
+    catch (ImagickException $e) { $result = stripos($e->getMessage(), "security policy") !== false ? "denied" : "error"; }
+    echo "imagick_", $coder, "=", $result, "\n";
+}
+echo "env_canary=", var_export([getenv("VERIFY_CANARY"), $_SERVER["VERIFY_CANARY"] ?? false, $_ENV["VERIFY_CANARY"] ?? false], true) === var_export([false, false, false], true) ? "hidden" : "visible", "\n";'
 
 # Holds a worker for ?s= seconds of wall clock, two frames deep so a slowlog stack
 # trace has something recognisable to show.
@@ -267,9 +292,18 @@ revision="$(docker image inspect --format '{{index .Config.Labels "org.openconta
 echo "    revision label: $revision"
 [ "$(docker image inspect --format '{{.Config.WorkingDir}}' "$IMAGE")" = "/var/www/html" ] \
     || fail "the working directory is not the application root"
+# The official base sets SIGQUIT; Horizon drains only on SIGTERM. Asserted on the
+# image config, which is what `docker stop` and every orchestrator read.
+[ "$(docker image inspect --format '{{.Config.StopSignal}}' "$IMAGE")" = "SIGTERM" ] \
+    || fail "the image stop signal is not SIGTERM"
+# 80 is declared next to the base's inherited 9000, so a port picked from the
+# image's metadata is the one nginx serves.
+docker image inspect --format '{{json .Config.ExposedPorts}}' "$IMAGE" | grep -q '"80/tcp"' \
+    || fail "the image does not declare port 80"
 
 section "PHP is a stable ${PHP_VERSION}.x at or above the ${PHP_MIN_VERSION} floor, in both SAPIs"
-start_web
+# VERIFY_CANARY is set on the container, so both probes can show it does not reach PHP.
+start_web -e VERIFY_CANARY=leaked
 printf '%s' "<?php $INFO_BODY" | put_file "$WEB" /var/www/html/public/verify-info.php
 fpm_info="$(docker exec "$WEB" curl -fsS --max-time 10 http://127.0.0.1/verify-info.php)" \
     || fail "the FPM info fixture did not answer: $fpm_info"
@@ -291,7 +325,7 @@ section 'required extensions load in both SAPIs'
 # The extensions the Dockerfile installs, by the name PHP reports, plus what Laravel
 # itself requires from the core build. A package that stops shipping a module — or
 # a module that fails to load in one SAPI only — fails here, not in production.
-REQUIRED_EXTENSIONS="bcmath ctype curl dom exif fileinfo filter gd gmp hash iconv imagick intl json mbstring mysqli mysqlnd openssl pcre PDO pdo_mysql pdo_pgsql pgsql redis session SimpleXML sodium tokenizer xml xmlreader xmlwriter zip Zend OPcache"
+REQUIRED_EXTENSIONS="bcmath bz2 calendar ctype curl date dom exif FFI fileinfo filter ftp gd gettext gmp hash iconv igbinary imagick intl json libxml mbstring mysqli mysqlnd openssl pcntl pcre PDO pdo_mysql pdo_pgsql pdo_sqlite pgsql posix random readline Reflection redis session shmop SimpleXML sockets sodium SPL sqlite3 standard sysvmsg sysvsem sysvshm tokenizer xml xmlreader xmlwriter xsl zip zlib Zend OPcache"
 for info in "$cli_info" "$fpm_info"; do
     sapi="$(field "$info" sapi)"
     loaded=",$(field "$info" extensions),"
@@ -302,11 +336,37 @@ for info in "$cli_info" "$fpm_info"; do
         case "$loaded" in *",$ext,"*) ;; *) missing="$missing $ext" ;; esac
     done
     [ -z "$missing" ] || fail "$sapi is missing extensions:$missing"
+    # What the extensions were built WITH, not only that they load.
+    [ "$(field "$info" redis_serializers)" = "igbinary" ] || fail "$sapi: redis has no igbinary serializer"
+    [ "$(field "$info" redis_compression)" = "lzf,zstd,lz4" ] \
+        || fail "$sapi: redis compression is '$(field "$info" redis_compression)', expected lzf,zstd,lz4"
+    [ "$(field "$info" gd)" = "freetype,jpeg,png,webp,avif,xpm" ] \
+        || fail "$sapi: gd supports '$(field "$info" gd)', expected freetype,jpeg,png,webp,avif,xpm"
 done
 
+section 'production ini baseline and ImageMagick policy, in both SAPIs'
+# The official base ships no php.ini; without php.ini-production, assertions run,
+# exception traces carry argument values (passwords, tokens) and the container's
+# environment lands in $_ENV. The coders are the ImageTragick family, which the
+# Dockerfile denies in ImageMagick's policy.
+for info in "$cli_info" "$fpm_info"; do
+    sapi="$(field "$info" sapi)"
+    for expected in zend.assertions=-1 zend.exception_ignore_args=1 variables_order=GPCS expose_php= \
+                    display_errors= short_open_tag= opcache.validate_timestamps=1 \
+                    imagick_MSL=denied imagick_MVG=denied imagick_PS=denied imagick_PDF=denied imagick_XPS=denied; do
+        actual="$(field "$info" "${expected%%=*}")"
+        [ "$actual" = "${expected#*=}" ] || fail "$sapi: ${expected%%=*} is '${actual}', expected '${expected#*=}'"
+    done
+done
+# php-fpm clears the environment for its workers (clear_env = yes): a container
+# variable — a database password meant for the entrypoint — is not readable by
+# request-serving code through getenv(), $_SERVER or $_ENV. (The CLI sees its
+# environment by design: that is how artisan is configured.)
+[ "$(field "$fpm_info" env_canary)" = "hidden" ] || fail "a container environment variable is visible to php-fpm"
+
 section 'the CLI and php-fpm keep their intended differences'
-# custom-php.ini is installed for php-fpm only: the CLI keeps PHP's own unlimited
-# memory and execution time for artisan and Horizon, and OPcache serves php-fpm.
+# php.ini (php-fpm) and php-cli.ini (the CLI) keep these apart: the CLI has no
+# memory or time limit for artisan and Horizon, and OPcache serves php-fpm.
 [ "$(field "$cli_info" memory_limit)" = "-1" ] || fail "the CLI memory_limit is not unlimited: $(field "$cli_info" memory_limit)"
 [ "$(field "$cli_info" max_execution_time)" = "0" ] || fail "the CLI has an execution time limit"
 [ "$(field "$fpm_info" memory_limit)" = "512M" ] || fail "php-fpm memory_limit is not 512M"
@@ -314,12 +374,30 @@ section 'the CLI and php-fpm keep their intended differences'
 [ "$(field "$fpm_info" opcache.enable)" = "1" ] || fail "OPcache is not enabled for php-fpm"
 case ",$(field "$cli_info" extensions)," in *,pcntl,*) ;; *) fail "pcntl (Horizon's signal handling) is missing from the CLI" ;; esac
 
+section 'a conf.d file overrides the image in both SAPIs'
+# The override path README "PHP configuration" gives consumers: a file in conf.d
+# that sorts after the image's wins over php.ini and php-cli.ini alike.
+override="$(run_bounded --entrypoint sh "$IMAGE" -c '
+    echo "memory_limit = 256M" > "$PHP_INI_DIR/conf.d/zz-app.ini"
+    echo "cli=$(php -r "echo ini_get(\"memory_limit\");")"
+    echo "fpm=$(php-fpm -i | sed -n "s/^memory_limit => \([^ ]*\) .*/\1/p")"' 2>&1)" \
+    || fail "the conf.d override probe failed: $override"
+[ "$(field "$override" cli)" = "256M" ] || fail "a conf.d file did not override the CLI: $override"
+[ "$(field "$override" fpm)" = "256M" ] || fail "a conf.d file did not override php-fpm: $override"
+
 section 'configuration files parse'
 docker exec "$WEB" nginx -t >/dev/null 2>&1 || fail "nginx -t failed"
 # ...and without the entrypoint, as a child image's build step or a `command:`
 # override running supervisord directly sees it.
 output="$(run_bounded --entrypoint nginx "$IMAGE" -t 2>&1)" || fail "nginx -t fails without the entrypoint: $output"
-docker exec "$WEB" sh -c 'php-fpm${PHP_VERSION} -t' >/dev/null 2>&1 || fail "php-fpm -t failed"
+docker exec "$WEB" php-fpm -t >/dev/null 2>&1 || fail "php-fpm -t failed"
+# The pool is this image's alone: the base's docker.conf (clear_env = no, listen =
+# 9000) and zz-docker.conf must be gone, not merely sorted after.
+[ "$(docker exec "$WEB" ls /usr/local/etc/php-fpm.d | tr '\n' ' ')" = "00-global.conf www.conf " ] \
+    || fail "php-fpm.d holds files besides this image's: $(docker exec "$WEB" ls /usr/local/etc/php-fpm.d | tr '\n' ' ')"
+[ "$(fpm_setting "$WEB" clear_env)" = "yes" ] || fail "php-fpm clear_env is not yes"
+[ "$(fpm_setting "$WEB" listen)" = "/run/php/php${PHP_VERSION}-fpm.sock" ] \
+    || fail "php-fpm listens on '$(fpm_setting "$WEB" listen)', not its unix socket"
 
 section 'the default web stack reports healthy through the image HEALTHCHECK'
 health=''
@@ -362,6 +440,20 @@ section 'hardening holds'
 if docker exec "$WEB" sh -c 'command -v convert || command -v magick' >/dev/null 2>&1; then
     fail "an ImageMagick CLI binary is installed"
 fi
+# The extensions were compiled in the image; the toolchain and headers were not kept.
+tools="$(docker exec "$WEB" sh -c 'for t in gcc cc c++ g++ make autoconf; do command -v $t || true; done')"
+[ -z "$tools" ] || fail "a compiler toolchain is installed: $tools"
+devs="$(docker exec "$WEB" sh -c "dpkg-query -Wf '\${Package}\n' | grep -- '-dev\$' || true")"
+[ -z "$devs" ] || fail "development packages are installed: $devs"
+# PHP workers run as www-data and must not be able to create files in the
+# application root (the official base makes it 1777).
+[ "$(docker exec "$WEB" stat -c '%a %U:%G' /var/www/html)" = "755 root:root" ] \
+    || fail "the application root is $(docker exec "$WEB" stat -c '%a %U:%G' /var/www/html), not 755 root:root"
+# The paths this image has always had still reach the official binaries.
+for link in /usr/bin/php "/usr/bin/php${PHP_VERSION}" "/usr/sbin/php-fpm${PHP_VERSION}"; do
+    v="$(docker exec "$WEB" "$link" -v 2>/dev/null | awk 'NR == 1 { print $2 }')"
+    [ "$v" = "$(field "$cli_info" version)" ] || fail "${link} does not run this image's PHP (got '${v}')"
+done
 
 section 'the php-fpm pool runs the documented defaults'
 for setting in "pm.max_children=20" "pm.start_servers=4" "pm.min_spare_servers=2" "pm.max_spare_servers=8" \
@@ -404,7 +496,7 @@ docker rm -f "$WEB" >/dev/null
 # A deployment that mounts its own [www] settings keeps them over the variables.
 start_web --entrypoint sh -- -c '
     printf "[www]\npm.max_children = 3\npm.start_servers = 2\npm.max_spare_servers = 3\n" \
-        > /etc/php/${PHP_VERSION}/fpm/pool.d/zz-override.conf
+        > /usr/local/etc/php-fpm.d/zz-override.conf
     exec /entrypoint.sh /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf'
 [ "$(fpm_setting "$WEB" pm.max_children)" = "3" ] || fail "a mounted pool override did not take effect"
 docker rm -f "$WEB" >/dev/null
@@ -442,8 +534,19 @@ expect_refusal TRUSTED_PROXIES -e 'TRUSTED_PROXIES=10.0.0.1;include' "$IMAGE"
 expect_refusal TRUSTED_PROXIES -e 'TRUSTED_PROXIES=10.0.0.1,0.0.0.0/0' "$IMAGE"
 # Anything php-fpm itself rejects, including a broken mounted pool file.
 expect_refusal "php-fpm rejected" --entrypoint sh "$IMAGE" -c '
-    printf "[www]\npm.max_children = banana\n" > /etc/php/${PHP_VERSION}/fpm/pool.d/zz-broken.conf
+    printf "[www]\npm.max_children = banana\n" > /usr/local/etc/php-fpm.d/zz-broken.conf
     exec /entrypoint.sh /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf'
+# A file at the Debian/Ubuntu package paths this image no longer reads, for the web
+# stack and for a passed command alike, rather than silently ignored.
+for retired in "/etc/php/${PHP_VERSION}/fpm/conf.d/zz-app.ini" "/etc/php/${PHP_VERSION}/fpm/pool.d/zz-app.conf" \
+               "/etc/php/${PHP_VERSION}/cli/conf.d/zz-app.ini" "/etc/php/${PHP_VERSION}/fpm/php.ini" \
+               "/etc/php/${PHP_VERSION}/cli/php.ini" "/etc/php/${PHP_VERSION}/fpm/php-fpm.conf"; do
+    for cmd in "/usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf" "php -v"; do
+        expect_refusal "is not read by this image's PHP" --entrypoint sh "$IMAGE" -c "
+            mkdir -p \"\$(dirname '${retired}')\" && echo '; app' > '${retired}'
+            exec /entrypoint.sh ${cmd}"
+    done
+done
 
 section 'a passed command runs as www-data, as PID 1, in the application root'
 # PID 1 is what receives SIGTERM from the container runtime. A shell or wrapper in
@@ -630,14 +733,60 @@ wait_for 10 docker exec "$CLIENT" test -s /tmp/inflight.code || fail "the in-fli
 logs="$(docker logs "$WEB" 2>&1)"
 grep -q 'fake-horizon: drained' <<<"$logs" || fail "Horizon was not allowed to finish draining: $logs"
 grep -q 'Horizon stopped for shutdown' <<<"$logs" || fail "the Horizon wrapper did not stop cleanly: $logs"
-# Nothing restarts Horizon once the stop has begun.
-after_term="$(sed -n '/received SIGTERM/,$p' <<<"$logs")"
+# Nothing restarts Horizon once the stop has begun. Matched on any signal, and
+# required to be found: a pattern that matched nothing would make this pass vacuously.
+after_term="$(sed -nE '/received SIG[A-Z]+ indicating exit request/,$p' <<<"$logs")"
+[ -n "$after_term" ] || fail "supervisord never logged the stop request: $logs"
+grep -q 'received SIGTERM indicating exit request' <<<"$after_term" \
+    || fail "the web stack was not stopped with SIGTERM: $(head -1 <<<"$after_term")"
 if grep -qE 'restarting in|Starting Laravel Horizon' <<<"$after_term"; then
     fail "Horizon was restarted during shutdown: $after_term"
 fi
 # horizon, then nginx (which waits for the request), then php-fpm.
 order="$(grep -oE 'stopped: (horizon|nginx|php-fpm)' <<<"$logs" | tr '\n' ' ')"
 [ "$order" = "stopped: horizon stopped: nginx stopped: php-fpm " ] || fail "unexpected stop order: $order"
+docker rm -f "$WEB" >/dev/null
+
+section 'a passed `php artisan horizon` drains on `docker stop`'
+# The service shape a deployment uses for its queue worker: Horizon as PID 1 through
+# the entrypoint. `docker stop` sends the image's stop signal straight to it; a signal
+# it does not handle would be ignored by PID 1 until the SIGKILL at the deadline.
+docker rm -f "$WEB" >/dev/null 2>&1 || true
+drun -d --name "$WEB" -e FAKE_ARTISAN="$FAKE_ARTISAN" --entrypoint sh "$IMAGE" -c '
+    printf "%s" "$FAKE_ARTISAN" > /var/www/html/artisan
+    exec /entrypoint.sh php artisan horizon' >/dev/null
+wait_for 20 logs_contain "$WEB" 'fake-horizon: started' || fail "the passed Horizon did not start: $(docker logs "$WEB" 2>&1)"
+started=$SECONDS
+docker stop -t 20 "$WEB" >/dev/null
+elapsed=$((SECONDS - started))
+code="$(docker inspect --format '{{.State.ExitCode}}' "$WEB")"
+logs="$(docker logs "$WEB" 2>&1)"
+grep -q 'fake-horizon: drained' <<<"$logs" || fail "the passed Horizon did not drain: $logs"
+[ "$code" = "0" ] || fail "the passed Horizon exited $code on docker stop (137: killed at the deadline)"
+[ "$elapsed" -lt 20 ] || fail "docker stop waited the full ${elapsed}s: the stop signal did not reach Horizon"
+docker rm -f "$WEB" >/dev/null
+
+section 'a changed file on a bind mount is served without a restart'
+# The development loop this image exists for: code mounted from the host, edited
+# there, and served on the next request. OPcache revalidates file timestamps every
+# opcache.revalidate_freq (2s by default) unless validate_timestamps is off.
+MOUNT_DIR="$(mktemp -d)"
+chmod 0755 "$MOUNT_DIR"
+printf '<?php echo "version-one\n";' > "$MOUNT_DIR/verify-live.php"
+chmod 0644 "$MOUNT_DIR/verify-live.php"
+start_web -e HORIZON_ENABLED=false -v "${MOUNT_DIR}:/var/www/html/public:ro"
+[ "$(docker exec "$WEB" curl -fsS --max-time 5 http://127.0.0.1/verify-live.php)" = "version-one" ] \
+    || fail "the mounted file was not served"
+printf '<?php echo "version-two\n";' > "$MOUNT_DIR/verify-live.php"
+# The mtime must move on even when the edit lands within the same second.
+touch -t "$(date -v+5S +%Y%m%d%H%M.%S 2>/dev/null || date -d '+5 seconds' +%Y%m%d%H%M.%S)" "$MOUNT_DIR/verify-live.php"
+served=''
+for _ in $(seq 1 10); do
+    served="$(docker exec "$WEB" curl -fsS --max-time 5 http://127.0.0.1/verify-live.php || true)"
+    [ "$served" = "version-two" ] && break
+    sleep 1
+done
+[ "$served" = "version-two" ] || fail "an edited mounted file was still served as '${served}' after 10s"
 docker rm -f "$WEB" >/dev/null
 
 section 'the Horizon wrapper retries while Redis is down and recovers when it returns'
@@ -697,6 +846,12 @@ expect_server "$dump" HTTP_X_FORWARDED_PROTO https
 section 'diagnostics are reachable only from inside the container'
 if from_client curl -sS -o /dev/null --connect-timeout 3 --max-time 5 "http://${WEB}:8080/fpm-status" 2>/dev/null; then
     fail "the diagnostics listener answered a peer container"
+fi
+# FastCGI is a unix socket only. A TCP listener (the official base's `listen = 9000`)
+# would let any peer run PHP with its own PHP_VALUE settings. The image still
+# declares EXPOSE 9000, inherited and impossible to unset; nothing may listen there.
+if from_client bash -c "exec 3<>/dev/tcp/${WEB}/9000" 2>/dev/null; then
+    fail "something accepts connections on port 9000"
 fi
 body="$(from_client curl -sS --max-time 5 "http://${WEB}/fpm-status" || true)"
 case "$body" in *"accepted conn"*|*"pool:"*) fail "the status page is served on port 80" ;; esac
