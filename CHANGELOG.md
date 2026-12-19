@@ -8,7 +8,7 @@ A change reaches a container when it is **re-created from a freshly pulled image
 deployment pinned by digest gets it only when it accepts the digest bump, so check each row
 against your deployment before accepting one.
 
-## Unreleased — PHP from the official image; 8.5, 8.4 and 8.3 from `main`
+## 2026-12-19
 
 Every line is now built on the official `php:<line>-fpm-trixie` image (Debian 13) instead of
 Ubuntu 24.04 with Ondřej Surý's packages. The entrypoint, supervisord, nginx, `as-app`,

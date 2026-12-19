@@ -56,8 +56,8 @@ Consuming applications must also build with `--pull` (or `pull: true` in
 means a refreshed base never reaches their build or their scan.
 
 The required status check is `Build, scan and stage`: one job that passes only when every
-line's `Build, scan and stage (<line>)` leg passed, so adding or removing a line never
-changes the ruleset.
+`Build, scan and verify (<line>, <arch>)` and `Stage the multi-arch image (<line>)` leg
+passed, so adding or removing a line never changes the ruleset.
 
 ## Rolling back a bad release
 
@@ -87,7 +87,7 @@ its own digest bump.
 
 A **patch release** needs nothing: Dependabot proposes the new base digests (see
 [Rebuild cadence](#rebuild-cadence)). A **new line**, or retiring one, is a Dockerfile edit plus
-one output key in `build.yml`; the pull request fails if the two disagree.
+three output keys in `build.yml`; the pull request fails if they disagree.
 
 1. **Add the line's stage**, pinned by digest, beside the others:
 
@@ -100,14 +100,16 @@ one output key in `build.yml`; the pull request fails if the two disagree.
    `8.6) PHP_MIN_VERSION=8.6.0 ;;` — the oldest patch release the build accepts, in both the
    CLI and php-fpm; `verify-image.sh` reads the same line. Raise a line's floor when PHP
    announces a security release, so a stale base fails the build instead of publishing.
-3. **Add its output key** to the `build` job in `.github/workflows/build.yml`
-   (`ref_8_6: ${{ steps.digest.outputs.ref_8_6 }}`). `promote` refuses to publish any line
-   while one has no key, so a missed step fails loudly.
+3. **Add its output keys** in `.github/workflows/build.yml`: two to the `build` job
+   (`digest_8_6_amd64: ${{ steps.digest.outputs.digest_8_6_amd64 }}` and the same for
+   `arm64`) and one to the `stage` job (`ref_8_6: ${{ steps.stage.outputs.ref_8_6 }}`).
+   A missing key fails the pull request, and `promote` refuses to publish any line while one
+   has none, so a missed step fails loudly.
 4. To make it the default for `build.sh` and a plain `docker build`, change `ARG PHP_LINE`.
 5. Check the PECL versions in the extension layer build on it (igbinary, redis and imagick
    each have to support the new PHP).
 
-Retiring a line is the reverse: remove its stage, its floor and its output key. Its tag stays
+Retiring a line is the reverse: remove its stage, its floor and its output keys. Its tag stays
 on Docker Hub, frozen. Say so in [CHANGELOG.md](CHANGELOG.md) either way.
 
     .github/scripts/php-lines.sh                    # the lines CI will build, validated
@@ -121,9 +123,10 @@ packages instead of a cached layer, and it labels the image with the commit (`-d
 working tree has uncommitted changes) and build time. For quick iteration on configuration,
 run `docker build` directly.
 
-**Only CI publishes.** Merge to `main` and `build.yml` builds each line once, stages it in
-GHCR, scans the Dockerfile and the image with Trivy, boots it to verify the runtime model,
-and only then — in a separate `promote` job, the one place the Docker Hub credential
+**Only CI publishes.** Merge to `main` and `build.yml` builds each line once per
+architecture, each on a native runner (amd64 and arm64), stages it in GHCR, scans the
+Dockerfile and each image with Trivy, boots each to verify the runtime model, joins the
+two verified images into one multi-arch index, and only then — in a separate `promote` job, the one place the Docker Hub credential
 exists — copies each line's exact digest onto `<line>` and `<line>-YYYYMMDD`, only once
 every line has passed. Nothing reaches
 Docker Hub without passing those gates, and every published image traces back to a commit.
@@ -134,7 +137,7 @@ Run the same checks CI does:
     ./build.sh 8.4
     PHP_LINE=8.4 .github/scripts/verify-image.sh laravel-php:8.4-local   # the full runtime suite
     VERIFY_SCOPE=smoke PLATFORM=linux/amd64 \
-        .github/scripts/verify-image.sh <amd64 image>          # the subset CI runs on arm64
+        .github/scripts/verify-image.sh <amd64 image>          # a quick subset, e.g. a foreign architecture under emulation
 
 `verify-image.sh` boots the image many times — to check versions and extensions in both SAPIs,
 the production ini baseline, the pool settings, start-up validation, a bind-mounted edit

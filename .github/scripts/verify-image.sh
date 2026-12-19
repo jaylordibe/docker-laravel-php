@@ -67,8 +67,8 @@ drun() { docker run ${platform_args[@]+"${platform_args[@]}"} "$@"; }
 #
 # A registry ref is narrowed to that platform's own manifest digest first. Pulling an
 # INDEX digest for a second platform fails ("cannot overwrite digest") once another
-# platform of the same index is local, which is exactly the state after CI's amd64
-# verification.
+# platform of the same index is local, as it is after verifying another architecture
+# of the same image on one machine.
 if [ -n "$PLATFORM" ]; then
     manifest="$(docker buildx imagetools inspect \
         --format '{{range .Manifest.Manifests}}{{if .Platform}}{{.Platform.OS}}/{{.Platform.Architecture}} {{.Digest}}{{"\n"}}{{end}}{{end}}' \

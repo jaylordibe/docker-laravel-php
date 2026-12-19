@@ -2,9 +2,10 @@ name: Build image
 
 # Builds, gates and publishes the base image, once per PHP line.
 #
-# The gate ordering is the point of this file: the image is built ONCE, pushed to a
-# staging tag, then scanned and booted BY DIGEST, and only that verified digest is
-# promoted onto the release tags. Scanning after moving the release tag would mean
+# The gate ordering is the point of this file: each architecture's image is built
+# ONCE, natively, pushed to staging, then scanned and booted BY DIGEST; the two
+# verified digests are joined into one index, and only that index is promoted onto
+# the release tags. Scanning after moving the release tag would mean
 # the tag consumers pull has already changed by the time anyone sees a finding;
 # rebuilding between scan and push would mean publishing something the scanner never
 # examined.
@@ -141,33 +142,49 @@ jobs:
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # Each line is built once per architecture, on a runner of that architecture: no
+  # emulation, so arm64 builds in about the time amd64 does and gets the same FULL
+  # verification. A publishing run pushes each architecture's image to staging by
+  # digest; `stage` then joins a line's two digests into the one multi-arch index
+  # that is promoted. A pull request pushes nothing (Dependabot's pull requests, like
+  # forks', get a read-only token): it loads each image locally and runs the same
+  # scan and verification against it.
   build:
-    name: Build, scan and stage (${{ matrix.line }})
+    name: Build, scan and verify (${{ matrix.line }}, ${{ matrix.arch }})
     needs: lines
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
-      # Every line runs to its own verdict, so one line's failure is visible as that
-      # line's; `promote` still publishes none of them unless all passed.
+      # Every leg runs to its own verdict, so one line's or architecture's failure is
+      # visible as that leg's; `promote` still publishes nothing unless all passed.
       fail-fast: false
       matrix:
         line: ${{ fromJSON(needs.lines.outputs.lines) }}
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     # packages: write for the staging push to GHCR — scoped to this repository and
     # to this job's lifetime. No Docker Hub secret is referenced in this job.
     permissions:
       contents: read
       packages: write
-    # Handed to the promote job, which runs on a fresh runner: one key per line, each
-    # written only by that line's leg (GitHub's documented pattern for matrix
-    # outputs; a single shared key would hold whichever leg finished last). A line
-    # added to the Dockerfile needs its key here; `promote` refuses to publish
-    # anything while a line's key is missing.
+    # Handed to `stage`: one key per line and architecture, each written only by that
+    # leg (GitHub's documented pattern for matrix outputs; a single shared key would
+    # hold whichever leg finished last). A line added to the Dockerfile needs its two
+    # keys here; `stage` fails the pull request while either is missing.
     outputs:
-      ref_8_5: ${{ steps.digest.outputs.ref_8_5 }}
-      ref_8_4: ${{ steps.digest.outputs.ref_8_4 }}
-      ref_8_3: ${{ steps.digest.outputs.ref_8_3 }}
+      digest_8_5_amd64: ${{ steps.digest.outputs.digest_8_5_amd64 }}
+      digest_8_5_arm64: ${{ steps.digest.outputs.digest_8_5_arm64 }}
+      digest_8_4_amd64: ${{ steps.digest.outputs.digest_8_4_amd64 }}
+      digest_8_4_arm64: ${{ steps.digest.outputs.digest_8_4_arm64 }}
+      digest_8_3_amd64: ${{ steps.digest.outputs.digest_8_3_amd64 }}
+      digest_8_3_arm64: ${{ steps.digest.outputs.digest_8_3_arm64 }}
     env:
       LINE: ${{ matrix.line }}
+      ARCH: ${{ matrix.arch }}
       PUBLISH: ${{ needs.lines.outputs.publish }}
 
     steps:
@@ -180,21 +197,15 @@ jobs:
           set -euo pipefail
           echo "base=$(.github/scripts/php-lines.sh --base "$LINE")" >> "$GITHUB_OUTPUT"
 
-      # arm64 is built under emulation on every run: a publishing run pushes it, a
-      # pull request builds it without pushing, so an extension that fails to compile
-      # on arm64 — or a build that no longer fits the job's time — fails the pull
-      # request rather than the publish.
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # The staging registry, with the job-scoped GITHUB_TOKEN. The scans and boots
-      # below pull the staged digest from it, so the login stays for the job. The
-      # most that token allows is overwriting a staging tag, which cannot change
-      # what is promoted: promotion copies the DIGEST this job verified. A run that
-      # does not publish never logs in.
+      # The staging registry, with the job-scoped GITHUB_TOKEN. The scan and the
+      # verification below pull the staged digest from it, so the login stays for the
+      # job. The most that token allows is overwriting a staging image, which cannot
+      # change what is promoted: `stage` checks that its index holds exactly the
+      # manifests these legs verified, and promotion copies that index's DIGEST. A
+      # run that does not publish never logs in.
       - name: Log in to the staging registry
         if: env.PUBLISH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -203,29 +214,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Build ONCE, for both architectures, and push to a staging tag. Everything
-      # below then scans and boots THAT EXACT ARTIFACT by digest, and the release
-      # tags are moved onto the same digest at the end.
+      # Build ONCE. A publishing run pushes the result to staging by digest, untagged,
+      # and everything below then scans and boots THAT EXACT ARTIFACT by digest; the
+      # release tags are moved onto an index of these same manifests at the end.
+      # Scanning a locally-built image and building again to push could not
+      # guarantee the two were identical: the second build re-runs `apt-get upgrade`
+      # and could resolve a different package set than the scanner ever saw.
       #
-      # The previous shape — scan a locally-built image, then build again to push —
-      # could not guarantee the two were identical: the second build re-ran
-      # `apt-get upgrade` and could resolve a different package set than the scanner
-      # ever saw. With caching off (see header) that divergence was guaranteed.
-      #
-      # `ghcr.io/<owner>/laravel-php:ci-staging-<line>` is overwritten every run and
-      # is not a tag any consumer should track. A run that fails a gate leaves it
-      # pointing at a rejected build; the release tags never move.
-      - name: Build and push to staging
+      # A pull request loads the image into the runner's daemon instead, under a
+      # local name that is never pushed.
+      - name: Build
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          # buildx cannot `load` a multi-platform result into the docker daemon, and a
-          # PR has nowhere to push to, so a PR loads amd64 here and builds arm64 in
-          # the next step.
-          platforms: ${{ env.PUBLISH == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-          push: ${{ env.PUBLISH == 'true' }}
+          platforms: linux/${{ matrix.arch }}
           load: ${{ env.PUBLISH != 'true' }}
+          tags: ${{ env.PUBLISH != 'true' && format('{0}:ci-staging-{1}', env.STAGING_IMAGE, matrix.line) || '' }}
+          outputs: ${{ env.PUBLISH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.STAGING_IMAGE) || '' }}
           pull: true
           no-cache: true
           build-args: |
@@ -233,27 +239,12 @@ jobs:
             BASE_IMAGE=${{ steps.meta.outputs.base }}
             VCS_REF=${{ needs.lines.outputs.revision }}
             BUILD_DATE=${{ needs.lines.outputs.created }}
-          # An SPDX SBOM per architecture, attached to the index next to the
-          # provenance attestation buildx already adds. Promotion copies the index
-          # as is, so both reach Docker Hub with the image (the promote job asserts
-          # the published index is byte-for-byte the staged one).
+          # An SPDX SBOM next to the provenance attestation buildx already adds. `stage`
+          # keeps both in the multi-arch index, and promotion copies that index as is
+          # (the promote job asserts the published index is the staged one).
           sbom: ${{ env.PUBLISH == 'true' }}
-          tags: ${{ env.STAGING_IMAGE }}:ci-staging-${{ matrix.line }}
 
-      - name: Build the arm64 image (not published)
-        if: env.PUBLISH != 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/arm64
-          outputs: type=cacheonly
-          pull: true
-          no-cache: true
-          build-args: |
-            PHP_LINE=${{ matrix.line }}
-            BASE_IMAGE=${{ steps.meta.outputs.base }}
-
-      - name: Resolve the built digest
+      - name: Resolve the built image
         id: digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -261,44 +252,32 @@ jobs:
           set -euo pipefail
           # Everything downstream refers to the image by digest, so the artifact that
           # is scanned, booted and finally promoted is provably the same one. A run
-          # that does not publish never pushes, so there is no digest to refer to —
-          # it uses the local tag. Written before any third-party action runs on this
-          # runner, and under this line's own key (see `outputs` above).
+          # that does not publish never pushes, so it uses the local name. Written
+          # before any third-party action runs on this runner, under this leg's own
+          # key (see `outputs` above).
           if [ "$PUBLISH" != "true" ]; then
             ref="${STAGING_IMAGE}:ci-staging-${LINE}"
           else
+            [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the build reported no digest (got '${DIGEST}')"; exit 1; }
             ref="${STAGING_IMAGE}@${DIGEST}"
           fi
           {
             echo "ref=${ref}"
-            echo "ref_${LINE//./_}=${ref}"
+            echo "digest_${LINE//./_}_${ARCH}=${ref}"
           } >> "$GITHUB_OUTPUT"
 
       # This repository IS the base image, so an OS-package CVE here is ours to fix
       # rather than something to inherit and suppress downstream. Failing the build
-      # is what stops it reaching every consuming application.
+      # is what stops it reaching every consuming application. Each architecture is
+      # scanned on its own leg, so both halves of what consumers pull are examined.
+      #
+      # TRIVY_PLATFORM is not optional: a published leg's image is an index holding
+      # one platform, and without it Trivy looks for linux/amd64 in it, which an arm64
+      # leg does not have.
       - name: Scan the image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ steps.digest.outputs.ref }}
-          format: table
-          exit-code: '1'
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          trivyignores: .trivyignore
-
-      # arm64 is half of what consumers pull and needs its own scan: the scan above
-      # resolves the runner's platform out of the index, so it only ever examined
-      # amd64. Same digest, other architecture. It runs BEFORE the image is verified:
-      # that step pulls the amd64 image into the local daemon, and a scanner that finds
-      # a same-named local image could examine it instead. The FULL runtime
-      # verification stays amd64-only — under QEMU emulation it is slow enough to
-      # become its own reliability problem — and arm64 gets the smoke subset below.
-      - name: Scan the arm64 image with Trivy
-        if: env.PUBLISH == 'true'
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
-          TRIVY_PLATFORM: linux/arm64
+          TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
           image-ref: ${{ steps.digest.outputs.ref }}
           format: table
@@ -308,41 +287,138 @@ jobs:
           trivyignores: .trivyignore
 
       # Trivy reads a filesystem; it never runs anything, so an image that cannot
-      # boot passes it cleanly. This boots it: the security model of the default web
-      # stack, and the runtime contract separate services are built on. A script
-      # rather than inline, so it runs unchanged against a local `./build.sh` result.
+      # boot passes it cleanly. This boots it, natively, on every architecture: the
+      # security model of the default web stack, and the runtime contract separate
+      # services are built on. A script rather than inline, so it runs unchanged
+      # against a local `./build.sh` result.
       - name: Verify the image
         env:
           IMAGE: ${{ steps.digest.outputs.ref }}
           PHP_LINE: ${{ matrix.line }}
         run: .github/scripts/verify-image.sh "$IMAGE"
 
-      # The arm64 image under QEMU: PHP version floor, extensions in both SAPIs,
-      # configuration that parses, and a web stack that boots and answers its
-      # probes. A package that is missing or broken on one architecture only — the
-      # failure a scan of the filesystem cannot see — fails here. After the amd64
-      # verification, because this pulls the arm64 image under the same name.
-      - name: Smoke-test the arm64 image
-        if: env.PUBLISH == 'true'
-        env:
-          IMAGE: ${{ steps.digest.outputs.ref }}
-          PHP_LINE: ${{ matrix.line }}
-          PLATFORM: linux/arm64
-          VERIFY_SCOPE: smoke
-        run: .github/scripts/verify-image.sh "$IMAGE"
+  # Joins each line's two verified per-architecture images into the one multi-arch
+  # index consumers pull, and hands its digest to `promote`. Before handing it on, it
+  # checks the index holds exactly two platforms, and that each is the manifest its
+  # `build` leg scanned and verified — so what is promoted is provably what passed.
+  #
+  # On a pull request nothing was pushed, so there is nothing to join: the job only
+  # checks that `build` has both keys for the line and writes the line's own key,
+  # which is what makes a line added without its keys fail the pull request instead
+  # of every publish after the merge.
+  stage:
+    name: Stage the multi-arch image (${{ matrix.line }})
+    needs: [lines, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        line: ${{ fromJSON(needs.lines.outputs.lines) }}
+    permissions:
+      contents: read
+      packages: write
+    # Handed to `build-gate` and `promote`, one key per line, as in `build`. A line
+    # added to the Dockerfile needs its key here too.
+    outputs:
+      ref_8_5: ${{ steps.stage.outputs.ref_8_5 }}
+      ref_8_4: ${{ steps.stage.outputs.ref_8_4 }}
+      ref_8_3: ${{ steps.stage.outputs.ref_8_3 }}
+    env:
+      LINE: ${{ matrix.line }}
+      PUBLISH: ${{ needs.lines.outputs.publish }}
+      BUILT: ${{ toJSON(needs.build.outputs) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # What is about to be published, observed from the staged artifact itself:
-      # index and per-architecture digests, source revision, attestations, and the
-      # PHP and package versions each architecture actually runs. In the job summary
-      # for a quick look, and as an artifact for the record.
-      - name: Write the release record
+      - name: Collect the line's verified images
+        id: built
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            key="digest_${LINE//./_}_${arch}"
+            ref="$(jq -r --arg k "$key" '.[$k] // empty' <<<"$BUILT")"
+            [ -n "$ref" ] || { echo "::error::the build job has no output key ${key} for PHP ${LINE}; add it (CONTRIBUTING.md \"PHP upgrade checklist\")"; exit 1; }
+            echo "${arch}=${ref}" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Set up Docker Buildx
         if: env.PUBLISH == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to the staging registry
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # `ghcr.io/<owner>/laravel-php:ci-staging-<line>` is overwritten every run and
+      # is not a tag any consumer should track. Promotion uses the digest checked
+      # here, never the tag.
+      - name: Join and check the multi-arch index
+        id: stage
         env:
-          IMAGE: ${{ steps.digest.outputs.ref }}
+          AMD64: ${{ steps.built.outputs.amd64 }}
+          ARM64: ${{ steps.built.outputs.arm64 }}
+        run: .github/scripts/stage-index.sh
+
+  # What is about to be published, observed from the staged index itself: index
+  # and per-architecture digests, source revision, attestations, and the PHP and
+  # package versions each architecture actually runs. In the job summary for a quick
+  # look, and as an artifact for the record. A job of its own, with read-only access
+  # to the registry: running the arm64 image here needs QEMU, a privileged container,
+  # which must not run where the staging write token is or the promoted digest is
+  # decided (`stage`). `promote` still waits for it.
+  record:
+    name: Record the release (${{ matrix.line }})
+    needs: [lines, stage]
+    if: needs.lines.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        line: ${{ fromJSON(needs.lines.outputs.lines) }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve the line's staged index
+        id: ref
+        env:
+          LINE: ${{ matrix.line }}
+          REFS: ${{ toJSON(needs.stage.outputs) }}
+        run: |
+          set -euo pipefail
+          ref="$(jq -r --arg k "ref_${LINE//./_}" '.[$k] // empty' <<<"$REFS")"
+          [ -n "$ref" ] || { echo "::error::no staged index for PHP ${LINE}"; exit 1; }
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to the staging registry (read)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Write the release record
+        env:
+          IMAGE: ${{ steps.ref.outputs.ref }}
         run: .github/scripts/release-record.sh "$IMAGE" release-record >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the release record
-        if: env.PUBLISH == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-record-${{ matrix.line }}-${{ github.run_id }}
@@ -350,16 +426,16 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  # One check, under one fixed name, for "every line built, scanned and verified".
-  # The matrix legs report as `Build, scan and stage (<line>)`, a set of names that
-  # changes whenever a line is added or removed; this job keeps the name the
-  # repository ruleset requires, and Dependabot's auto-merge waits on, stable. It
-  # fails unless every leg succeeded — skipped or cancelled included — and every
-  # line has its output key in `build`, so a line added without one fails its pull
-  # request instead of blocking every publish after the merge.
+  # One check, under one fixed name, for "every line built, scanned, verified and
+  # staged". The matrix legs report under names that change whenever a line is added
+  # or removed; this job keeps the name the repository ruleset requires, and
+  # Dependabot's auto-merge waits on, stable. It fails unless every leg of `build`
+  # and `stage` succeeded — skipped or cancelled included — and every line has its
+  # output key in `stage`, so a line added without one fails its pull request
+  # instead of blocking every publish after the merge.
   build-gate:
     name: Build, scan and stage
-    needs: [lines, build]
+    needs: [lines, build, stage]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -368,22 +444,25 @@ jobs:
         env:
           LINES_RESULT: ${{ needs.lines.result }}
           BUILD_RESULT: ${{ needs.build.result }}
+          STAGE_RESULT: ${{ needs.stage.result }}
           LINES: ${{ needs.lines.outputs.lines }}
-          REFS: ${{ toJSON(needs.build.outputs) }}
+          REFS: ${{ toJSON(needs.stage.outputs) }}
         run: |
           set -euo pipefail
-          echo "lines: ${LINES_RESULT}, build: ${BUILD_RESULT}"
+          echo "lines: ${LINES_RESULT}, build: ${BUILD_RESULT}, stage: ${STAGE_RESULT}"
           # Each test exits on its own: under `set -e` a failure on the left of `&&`
           # does not stop the script, and the loop below would then pass on nothing.
           [ "$LINES_RESULT" = "success" ] || exit 1
           [ "$BUILD_RESULT" = "success" ] || exit 1
+          [ "$STAGE_RESULT" = "success" ] || exit 1
           [ "$(jq 'length' <<<"$LINES")" -gt 0 ] || { echo "::error::no PHP lines were resolved"; exit 1; }
           for line in $(jq -r '.[]' <<<"$LINES"); do
             ref="$(jq -r --arg k "ref_${line//./_}" '.[$k] // empty' <<<"$REFS")"
-            [ -n "$ref" ] || { echo "::error::the build job has no output key ref_${line//./_} for PHP ${line}; add it (CONTRIBUTING.md \"PHP upgrade checklist\")"; exit 1; }
+            [ -n "$ref" ] || { echo "::error::the stage job has no output key ref_${line//./_} for PHP ${line}; add it (CONTRIBUTING.md \"PHP upgrade checklist\")"; exit 1; }
           done
 
-  # Promote the digests that passed every gate in `build` onto the release tags.
+  # Promote the digests that passed every gate in `build` and `stage` onto the
+  # release tags.
   # This is a manifest operation, not a rebuild: no layer can differ from what was
   # scanned and booted. The date-stamped tag records which image each day published
   # (a second run on the same day moves it, so roll back by digest —
@@ -408,7 +487,7 @@ jobs:
   # not here — see CONTRIBUTING.md "Rebuild cadence", item 1, for the branch policy and secrets.
   promote:
     name: Promote the verified digests
-    needs: [lint, config-scan, lines, build, build-gate]
+    needs: [lint, config-scan, lines, build, stage, record, build-gate]
     if: needs.lines.outputs.publish == 'true'
     environment: docker-hub
     runs-on: ubuntu-latest
@@ -419,7 +498,7 @@ jobs:
       packages: read
     env:
       LINES: ${{ needs.lines.outputs.lines }}
-      REFS: ${{ toJSON(needs.build.outputs) }}
+      REFS: ${{ toJSON(needs.stage.outputs) }}
       REVISION: ${{ needs.lines.outputs.revision }}
       DATE: ${{ needs.lines.outputs.date }}
     steps:
@@ -435,14 +514,14 @@ jobs:
 
       # Before any tag moves: every line has a staged digest in this repository's
       # staging package, and the image behind it says it is that line, built from
-      # this run's commit. A line whose key is missing from `build`'s outputs, or a
+      # this run's commit. A line whose key is missing from `stage`'s outputs, or a
       # digest that is some other line's, stops the whole publish here.
       - name: Check every line's staged digest
         run: |
           set -euo pipefail
           for line in $(jq -r '.[]' <<<"$LINES"); do
             ref="$(jq -r --arg k "ref_${line//./_}" '.[$k] // empty' <<<"$REFS")"
-            [[ "$ref" =~ ^${STAGING_IMAGE}@sha256:[0-9a-f]{64}$ ]] \
+            [[ "$ref" == "${STAGING_IMAGE}@sha256:"* && "${ref#"${STAGING_IMAGE}"@sha256:}" =~ ^[0-9a-f]{64}$ ]] \
               || { echo "::error::no verified staged digest for PHP ${line} (got '${ref}')"; exit 1; }
             labels="$(docker buildx imagetools inspect --format '{{json (index .Image "linux/amd64").Config.Labels}}' "$ref")"
             version="$(jq -r '.["org.opencontainers.image.version"]' <<<"$labels")"
