@@ -1,15 +1,16 @@
 # DOCKER + NGINX + LARAVEL + PHP 8.5
 
 Base image for Laravel APIs: Ubuntu 24.04 + nginx + PHP-FPM + Horizon under supervisord.
-Published as `jaylordibe/laravel-php:<php-version>`.
+Published as `jaylordibe/laravel-php`.
 
-| Branch | Image tags | How it is published |
-|---|---|---|
-| `main` | `8.5`, `8.5-YYYYMMDD` | CI: on every merge to `main`, and weekly |
-| [`8.4`](../../tree/8.4), [`8.3`](../../tree/8.3), [`8.0`](../../tree/8.0) | `8.4`, `8.3`, `8.0` | Frozen; manual builds, not rebuilt automatically |
+| Tag | What it is |
+|---|---|
+| `8.5` | The current image. Rebuilt every week and on every change, so it carries the latest OS security updates. |
+| `8.5-YYYYMMDD` | The `8.5` image as built on that day. |
+| `8.4`, `8.3`, `8.0` | Frozen: no longer rebuilt, so they collect unpatched CVEs. Use them only while you move to `8.5`. |
 
-`main` is the current PHP version. When the next one starts, the current line is branched
-off `main` as a frozen version branch (see [PHP upgrade checklist](#php-upgrade-checklist)).
+What changed, and what to do about it, is in [CHANGELOG.md](CHANGELOG.md). How the image is
+built, published and released is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Running it
 
@@ -66,103 +67,22 @@ with an error instead of guessing.
 and let Dependabot or Renovate propose the bumps. `8.5` moves on every rebuild, so an
 unpinned `FROM` makes the same commit build a different image tomorrow.
 
-## Upgrading to this release
+## Staying current
 
-Like every change below, these reach a container when it is **re-created from a freshly
-pulled `8.5`**; a digest pin picks them up only when the bump is accepted. Check each row
-against your deployment before accepting it.
+`FROM ubuntu:24.04` is a snapshot: an image built once and never rebuilt collects HIGH CVEs
+(openssl, nginx, ...) that show up in the image scan of every application built on it. So `8.5`
+is rebuilt every Monday and on every change, and that only helps an application that picks
+the rebuild up:
 
-| Change | Who is affected, and what to do |
-|---|---|
-| **PHP 8.5.12 or newer is required**; the build fails otherwise | Nobody at runtime. A build that cannot get 8.5.12+ from the PPA now fails instead of publishing an older PHP. |
-| **`WORKDIR /var/www/html`** (was `/`) | A child Dockerfile with no `WORKDIR` of its own whose `COPY`/`RUN` used paths relative to `/` now resolves them against `/var/www/html`. Set your own `WORKDIR` or use absolute paths. Commands such as `docker run <image> php artisan migrate` now work without one. |
-| **Forwarded headers are filtered when `TRUSTED_PROXIES` is set** | X-Forwarded-Proto/Host/Port/Prefix now reach PHP only from a listed proxy, and X-Forwarded-For/Forwarded never do (nginx has already put the client in `REMOTE_ADDR`). With `TRUSTED_PROXIES` **unset** nothing changes. If you set it, configure Laravel as in [Trusted proxies](#trusted-proxies) — this fixes a case where `trustProxies(at: '*')` returned a client-supplied IP. |
-| `TRUSTED_PROXIES` is validated | Each entry must be an IP, a CIDR or a hostname (hostnames are resolved once, at start, as nginx did before). A `/0` network or anything else stops the container with a message. Loopback is still skipped with a message — and a value with **only** loopback in it now filters forwarded headers (none pass) instead of passing them all through. Entries may be separated by commas (the form Laravel reads), spaces or line breaks; `EXTRA_WRITABLE_PATHS` takes spaces or line breaks. |
-| **Graceful shutdown now drains**: nginx stops before php-fpm, nginx waits up to 30s for in-flight requests, php-fpm then up to 10s | A stop used to cut in-flight requests off with a 502 within about a second. Give the web service a stop grace period of **at least 60s** (plus your longest Horizon job if Horizon runs in the same container), or the platform SIGKILLs part-way. |
-| `request_terminate_timeout_track_finished = yes` | Work after the response — terminable middleware, `dispatchAfterResponse()` jobs — is now killed with the request at 120s instead of running unbounded. Move anything longer onto the queue. |
-| php-fpm status has its own listener | `/fpm-status` on `127.0.0.1:8080` now answers even when every worker is busy. `/fpm-ping` is unchanged and still reflects saturation. New: `healthcheck.sh liveness`. |
-| Pool sizing and slow-request logging are environment variables | Defaults are unchanged (`pm.max_children = 20` …). Invalid values stop the container at start. Slow requests (over 5s) are now logged — see [Slow requests](#slow-requests). A mounted `www.conf` or `[www]` override still wins. |
-| `HORIZON_*` tunables are validated | Each must be a whole number of seconds ≥ 1, and `HORIZON_BACKOFF_MAX` ≥ `HORIZON_BACKOFF_START`. Otherwise the container stops at start with a message (was: a broken retry loop). |
-| `EXTRA_WRITABLE_PATHS` entries are paths, not glob patterns | `public/*` used to expand; list each directory explicitly. |
-| nginx's body limit is 220M (was 200M) | It now equals PHP's `post_max_size`, so a full 200M file plus its multipart encoding is accepted instead of refused by nginx with 413. See [Upload limits](#upload-limits). |
-| `org.opencontainers.image.version` is `8.5` (was Ubuntu's `24.04`); `revision`/`created` labels added | Tooling that read the version label as the Ubuntu release. |
+- **Pin by digest** (`jaylordibe/laravel-php:8.5@sha256:…`) and let Dependabot or Renovate
+  propose the bumps, as [Running it](#running-it) says.
+- **Build with `--pull`** (`pull: true` in `docker/build-push-action`). Without it a cached
+  `FROM jaylordibe/laravel-php:8.5` layer means a refreshed base never reaches your build or
+  your scan.
+- **Read [CHANGELOG.md](CHANGELOG.md) before accepting a bump.** A change reaches a container
+  when it is re-created from the new image; a plain restart keeps the image it has.
 
-## Breaking changes for consumers (previous release)
-
-These change runtime behaviour. An existing container keeps running untouched; each one picks
-these up when it is next **re-created from a freshly pulled `8.5`** (`compose pull && up`, a
-rescheduled pod) — a plain restart reuses the image it already has. Consumers that pin by digest
-pick them up only when they accept the digest bump.
-
-| Change | What breaks |
-|---|---|
-| Horizon runs as `www-data` (was root) | Queue jobs writing **outside** `storage/` and `bootstrap/cache` — e.g. `public/uploads`, a custom filesystem disk root, a mounted export dir — now fail with permission denied. It surfaces as a job exception in `failed_jobs`, not a container error, so it is easy to miss. |
-| `request_terminate_timeout = 120s` (was unset) | A hard kill for any request still executing after 120s of wall clock. nginx answers 504 at 60s but does not stop PHP; this is what frees the worker. See [Request time limits](#request-time-limits). |
-| `imagemagick` CLI removed (extension kept) | `exec('convert …')` / `shell_exec('magick …')` fail. `Imagick` in PHP is unaffected. |
-| ImageMagick policy hardened | `Imagick` reading/writing PS, EPS, PDF, XPS, MSL or MVG is denied. SVG still works. |
-| `pm.max_children` 5 → 20 | Up to 4× the concurrent PHP processes, so 4× peak memory. Check the container's memory limit before deploying. |
-| Client-IP reconstruction is now opt-in | Unchanged by default: `Request::ip()` still reports the direct peer. Set `TRUSTED_PROXIES` to your edge's address to get real client IPs — see below. |
-| `add-apt-repository`, `lsb-release` removed | Consumer Dockerfiles calling them fail at build time (loud, not silent). |
-| A command passed to the container now **runs** (it used to be ignored, and supervisord started anyway) | A `docker run <image> <args>`, a compose `command:`, an orchestrator `args:`/`command`, or a `CMD` in a child Dockerfile — all silently ignored before — now replaces the web stack and runs as `www-data`. Remove it to keep the web stack. |
-| `HORIZON_ENABLED` must be `true` or `false` | For the web stack, any other value stops the container at start, with a message naming the variable. Unset means `true`, as before. |
-| The default command is now the image's `CMD`, and `/entrypoint.sh` with **no command** stops the container | A child image that sets its own `ENTRYPOINT` and execs `/entrypoint.sh` with no arguments (Docker resets the inherited `CMD` when a child sets `ENTRYPOINT`) exits at start with `no command to run`. Declare a `CMD` in the child, or pass the web-stack command explicitly. Children that keep the base `ENTRYPOINT` and set no `CMD` of their own are unaffected. |
-| Horizon in the web stack is switched by `HORIZON_ENABLED`, not by editing `supervisord.conf` | `[program:horizon]` now reads `autostart=%(ENV_HORIZON_ENABLED)s`. A child image that disabled Horizon by rewriting a literal `autostart=true` no longer matches anything, and Horizon silently runs again. Set `HORIZON_ENABLED=false` instead. |
-| The image `HEALTHCHECK` follows the running command | The web stack is still probed through php-fpm. Any other command reports healthy — it is PID 1, so its exit is the failure signal. A child that keeps the base `HEALTHCHECK` for a worker should replace it with an application-level check. |
-| The ownership fix no longer follows links | `storage/`, `bootstrap/cache` and `EXTRA_WRITABLE_PATHS` entries are chowned without following symlinks (`chown -h`), and a regular file with more than one hard link is skipped. A symlink into a mounted directory, or a hard-linked file, keeps its owner — give such a target to `www-data` yourself. |
-
-## Rebuild cadence — read this first
-
-`FROM ubuntu:24.04` is a **snapshot**. The Dockerfile runs `apt-get upgrade`, but that only
-makes an image current *as of the moment it was built*. An image published once and never
-rebuilt accumulates HIGH CVEs (openssl, nginx, ...) that surface in the image scan of every
-downstream application, even though nothing in the application changed.
-
-Rebuild cadence, not the Dockerfile, is the control:
-
-- `.github/workflows/build.yml` builds, scans and publishes on every merge to `main`, and
-  rebuilds `main` every Monday (GitHub runs `schedule` only from the default branch).
-- A frozen version branch that carries `build.yml` publishes its own version when it is
-  pushed, and only when the branch is named for the version its Dockerfile builds.
-
-Two things are required for this to actually work, both in the repository settings:
-
-1. **A `docker-hub` environment** holding `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` as
-   *environment* secrets (not repository secrets, which every job could read), with its
-   deployment branches restricted to exactly `main` and any frozen version branch you
-   still publish — not a `8.*` wildcard, which any new branch would match. Only the `promote`
-   job runs in it. Use a CI-only Docker Hub access token for it, and rotate any token
-   that was previously stored as a repository secret.
-   No required reviewer: the weekly rebuild exists to publish OS security updates
-   unattended, and a reviewer would hold every one of them until someone approves.
-2. **GitHub Packages enabled** for the repository: every build is staged in
-   `ghcr.io/<owner>/laravel-php` with the workflow's own `GITHUB_TOKEN`.
-
-Consuming applications must also build with `--pull` (or `pull: true` in
-`docker/build-push-action`). Without it a cached `FROM jaylordibe/laravel-php:8.5` layer
-means a refreshed base never reaches their build or their scan.
-
-## Rolling back a bad release
-
-Revert the offending commit on `main` and let CI publish again. That is the rollback that
-holds: the weekly rebuild republishes `main`'s head onto the version tag.
-
-To bridge the gap until then, re-point the tag at the last good image **by digest** —
-a dated tag (`8.5-YYYYMMDD`) is re-pushed by a second build on the same day, a digest
-never changes:
-
-```bash
-docker buildx imagetools create --tag jaylordibe/laravel-php:8.5 \
-    jaylordibe/laravel-php@sha256:<last good digest>
-```
-
-This needs a Docker Hub push credential, and lasts only until the next scheduled run.
-Every publish's digest is in its run's summary and `promote` job log, and the `build` job
-keeps a **release record** artifact (90 days): index and per-architecture digests, source
-revision, attestations, and the PHP and package versions each architecture actually runs. So
-the last good digest — and what was in it — is always on record.
-
-Consumers pinned by digest are untouched either way; a consumer rolls back by reverting
-its own digest bump.
+To roll back, revert your own digest bump.
 
 ## Health
 
@@ -461,6 +381,13 @@ stops the container at start with a clear message rather than leaving nginx cras
 If every entry is skipped, forwarded headers are still filtered (none pass), not passed
 through: setting `TRUSTED_PROXIES` always means "filter".
 
+## ImageMagick
+
+The PHP `imagick` extension is installed; the `imagemagick` command-line tools (`convert`,
+`magick`) are not, so `exec()` or `shell_exec()` calls to them fail. The ImageMagick policy
+denies the PS, PS2, PS3, EPS, PDF, XPS, MSL, MVG, TEXT, SHOW, WIN and PLT coders, so `Imagick`
+cannot read or write those formats. SVG still works.
+
 ## Privilege model
 
 | Process | User |
@@ -483,56 +410,3 @@ Extend the list with `EXTRA_WRITABLE_PATHS` (operator configuration: whatever it
 those writable trees can steer it onto a file outside them. It relies on the kernel's
 `fs.protected_hardlinks` (on by default on mainstream distributions) to stop a hard link to
 someone else's file being created in the first place — keep it on for hosts running this image.
-
-## PHP upgrade checklist
-
-1. `Dockerfile` — `PHP_VERSION`. This is the **only** place the version is written.
-   The config files carry an `@PHP_VERSION@` placeholder that the build substitutes,
-   and the build fails if any placeholder survives, so the fpm socket path and the
-   fpm binary name cannot drift out of step.
-2. `Dockerfile` — `PHP_MIN_VERSION`, the security floor: the oldest patch release the build
-   accepts, in both the CLI and php-fpm. Set it to the new branch's current release. Raise
-   it on existing branches when PHP announces a security release, so a stale package source
-   fails the build instead of publishing; `verify-image.sh` reads the same line.
-In this order, so two branches never publish the same tag:
-
-1. Freeze the current line: push a branch named for it from `main`
-   (`git push origin main:refs/heads/8.5`). It cannot publish yet: it is not in the
-   `docker-hub` environment's deployment branches.
-2. Make the two changes on `main` and merge; that publishes the new version tag.
-3. Only then, if the frozen line should keep publishing its tag when pushed, add its
-   branch to the `docker-hub` environment's deployment branches.
-
-The image tag comes from `PHP_VERSION` (`.github/scripts/image-version.sh`), in CI and in
-`build.sh`, so nothing else needs an edit.
-
-    grep -nE '^ *(PHP_VERSION|PHP_MIN_VERSION)=' Dockerfile    # the two values to change
-
-## Local build
-
-`build.sh` builds for this machine's architecture and loads the result locally as
-`laravel-php:<php-version>-local`. It never pushes and never touches git. Like CI it builds with
-`--pull --no-cache`, so a local rebuild re-runs `apt-get upgrade` and gets the current
-packages instead of a cached layer, and it labels the image with the commit (`-dirty` when the
-working tree has uncommitted changes) and build time. For quick iteration on configuration,
-run `docker build` directly.
-
-**Only CI publishes.** Merge to `main` and `build.yml` builds once, stages it in
-GHCR, scans the Dockerfile and the image with Trivy, boots it to verify the runtime model,
-and only then — in a separate `promote` job, the one place the Docker Hub credential
-exists — copies that exact digest onto `<php-version>` and `<php-version>-YYYYMMDD`. Nothing reaches
-Docker Hub without passing those gates, and every published image traces back to a commit.
-
-Run the same checks CI does:
-
-    .github/scripts/lint.sh                                   # shell syntax, ShellCheck, actionlint
-    ./build.sh
-    .github/scripts/verify-image.sh laravel-php:8.5-local     # the full runtime suite
-    VERIFY_SCOPE=smoke PLATFORM=linux/amd64 \
-        .github/scripts/verify-image.sh <amd64 image>          # the subset CI runs on arm64
-
-`verify-image.sh` boots the image many times — to check versions and extensions in both SAPIs,
-the pool settings, start-up validation, slow-request logging, behaviour with every worker busy,
-draining on stop, Horizon's retry and recovery, forwarded-header filtering and upload limits —
-and removes everything it starts. It takes a few minutes. `release-record.sh <registry ref>
-<dir>` writes the release record for any published image.

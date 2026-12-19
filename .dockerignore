@@ -8,6 +8,8 @@
 **/.DS_Store
 tasks
 README.md
+CONTRIBUTING.md
+CHANGELOG.md
 build.sh
 examples
 .shellcheckrc

@@ -150,7 +150,7 @@ jobs:
           #
           # It does not stop a version branch that builds the SAME version as
           # `main` (e.g. `8.5` before `main` has moved to 8.6) from publishing that
-          # tag too. What prevents that is the order in README "PHP upgrade
+          # tag too. What prevents that is the order in CONTRIBUTING.md "PHP upgrade
           # checklist": a frozen branch joins the `docker-hub` environment's
           # deployment branches only after `main` builds the next version.
           #
@@ -314,7 +314,7 @@ jobs:
   # Promote the digest that passed every gate in `build` onto the release tags. This
   # is a manifest operation, not a rebuild: no layer can differ from what was scanned
   # and booted. The date-stamped tag records which image each day published (a second
-  # run on the same day moves it, so roll back by digest — README "Rolling back"); the
+  # run on the same day moves it, so roll back by digest — CONTRIBUTING.md "Rolling back"); the
   # bare version tag is what consumers track.
   #
   # Its own job, on a fresh runner, so the registry credential is never on a machine
@@ -328,7 +328,7 @@ jobs:
   #
   # The `docker-hub` environment is where the controls that hold against someone
   # with write access live, and they are configured in the repository settings,
-  # not here — see README "Rebuild cadence", item 1, for the branch policy and secrets.
+  # not here — see CONTRIBUTING.md "Rebuild cadence", item 1, for the branch policy and secrets.
   promote:
     name: Promote the verified digest
     needs: [lint, config-scan, build]
@@ -374,7 +374,7 @@ jobs:
       # the index that was scanned and verified — same digest, so the same
       # manifests, provenance and SBOM. A mismatch cannot be undone here (the tags
       # have moved), but it turns the run red and says so, instead of a silent
-      # divergence; README "Rolling back" covers re-pointing.
+      # divergence; CONTRIBUTING.md "Rolling back" covers re-pointing.
       - name: Confirm the release tags carry the verified digest
         env:
           IMAGE_REF: ${{ needs.build.outputs.ref }}
