@@ -19,40 +19,31 @@ name: Build image
 # to clear would persist downstream. A few minutes of build time is the price of
 # the rebuild actually rebuilding.
 #
-# The image tag is derived from the branch name, because this repository keeps one
-# branch per PHP version (8.3, 8.4, 8.5). That lets this file be cherry-picked
-# between those branches unchanged.
+# `main` carries the current PHP version; a frozen version branch (cut from `main`
+# when the next version starts there) keeps its own copy of this file. The image tag
+# is the Dockerfile's PHP_VERSION (.github/scripts/image-version.sh), so this file
+# works unchanged on either.
 
 on:
   push:
     branches:
+      - main
       - '8.*'
   pull_request:
   workflow_dispatch:
-  # Called per version branch by `main`'s scheduled-rebuild.yml, which references
-  # this file at that branch (`…/build.yml@8.5`); the ref below controls which
-  # branch's Dockerfile actually gets built.
-  workflow_call:
-    inputs:
-      ref:
-        description: 'Branch to build; also becomes the image tag.'
-        type: string
-        required: true
-    # A called workflow sees an environment secret only if its caller passes it by
-    # name; unpassed, it is silently empty. The value still resolves only in the job
-    # that declares `environment: docker-hub` (promote).
-    secrets:
-      DOCKERHUB_USERNAME:
-        required: true
-      DOCKERHUB_TOKEN:
-        required: true
+  # `FROM ubuntu:24.04` is a snapshot and `apt-get upgrade` only makes a build
+  # current as of that build. Rebuilding weekly is what keeps OS security updates
+  # flowing into the published image, and from there, through the consumers'
+  # Dependabot digest bumps, into every application built on it. GitHub runs
+  # `schedule` only from the default branch, so this rebuilds `main`'s image; a
+  # frozen version branch is rebuilt when it is pushed.
+  schedule:
+    - cron: '0 4 * * 1' # Monday 04:00 UTC
 
 concurrency:
-  # github.ref_name (not github.ref) so a push and a scheduled rebuild of the same
-  # branch land in the SAME group. github.ref is refs/heads/8.5 while workflow_call
-  # passes a bare 8.5, which previously let both run concurrently and race to push
-  # identical tags.
-  group: build-${{ inputs.ref || github.ref_name }}
+  # A push and a scheduled rebuild of the same branch share one group, so they can
+  # never race to push the same tags.
+  group: build-${{ github.ref_name }}
   cancel-in-progress: true
 
 permissions:
@@ -76,8 +67,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref || github.ref }}
 
       - name: Lint
         run: .github/scripts/lint.sh
@@ -97,8 +86,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref || github.ref }}
 
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -129,11 +116,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref || github.ref }}
 
-      # The commit actually checked out — not github.sha, which for a scheduled call
-      # from `main` is main's commit, not the version branch being built.
+      # The commit actually checked out, recorded once for the labels, the release
+      # record and the promote summary.
       - name: Record the source revision
         id: source
         run: |
@@ -146,37 +131,28 @@ jobs:
         # Through env, never interpolated into the script: a ref name can contain
         # shell syntax, and `${{ }}` is substituted before bash parses the line.
         env:
-          INPUT_REF: ${{ inputs.ref }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_REF:-$REF_NAME}"
-          # A pull_request ref_name looks like "42/merge", which is not a usable
-          # tag. Nothing is pushed on a PR anyway, so any local-only name will do.
-          case "$TAG" in
-            */*) TAG="pr" ;;
-          esac
+          # The tag is the PHP version the Dockerfile builds, never the branch name,
+          # so `main` publishes `8.5` and a frozen branch its own version.
+          TAG="$(.github/scripts/image-version.sh)"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "date_tag=${TAG}-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
-          # Only a version BRANCH publishes. A pull request, a manual dispatch from
-          # any other branch, or a dispatch from a git TAG that happens to be named
-          # like one (`8.5`) runs every gate against a local amd64 build and pushes
-          # nothing — otherwise a writer could publish unreviewed code onto the tag
-          # every consumer tracks. A scheduled call passes the branch name as an
-          # input (a called workflow sees the caller's event, so the input is what
-          # identifies it).
+          # Only `main`, or a version branch named for the version its Dockerfile
+          # builds, publishes. A pull request, a dispatch from any other branch, a
+          # dispatch from a git TAG, or a version branch whose Dockerfile says
+          # another version runs every gate against a local amd64 build and pushes
+          # nothing; otherwise a writer could publish unreviewed code onto the tag
+          # every consumer tracks, or a stale branch could overwrite `main`'s tag.
           #
           # This prevents ACCIDENTS. It cannot stop someone with write access, who
           # can change this file on their own branch; the `promote` job's
           # environment and its deployment-branch policy are what do that.
-          if [ -n "$INPUT_REF" ] || [ "$REF_TYPE" = "branch" ]; then
-            IS_BRANCH=true
-          else
-            IS_BRANCH=false
-          fi
-          if [ "$EVENT_NAME" != "pull_request" ] && [ "$IS_BRANCH" = true ] && printf '%s' "$TAG" | grep -Eq '^8\.[0-9]+$'; then
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$REF_TYPE" = "branch" ] \
+            && { [ "$REF_NAME" = "main" ] || [ "$REF_NAME" = "$TAG" ]; }; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
             echo "publish=false" >> "$GITHUB_OUTPUT"
@@ -212,7 +188,7 @@ jobs:
       # `apt-get upgrade` and could resolve a different package set than the scanner
       # ever saw. With caching off (see header) that divergence was guaranteed.
       #
-      # `ghcr.io/<owner>/laravel-php:ci-staging-<branch>` is overwritten every run and
+      # `ghcr.io/<owner>/laravel-php:ci-staging-<version>` is overwritten every run and
       # is not a tag any consumer should track. A run that fails a gate leaves it
       # pointing at a rejected build; the release tags never move.
       - name: Build and push to staging

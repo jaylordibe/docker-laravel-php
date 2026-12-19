@@ -3,8 +3,8 @@
 # Builds the image LOCALLY, for this machine's architecture, and loads it into the
 # local Docker daemon. It never pushes and never touches git.
 #
-# Publishing is CI's job alone (.github/workflows/build.yml): push the version
-# branch and that workflow builds once, scans with Trivy, boots the image to verify
+# Publishing is CI's job alone (.github/workflows/build.yml): merge to `main` and
+# that workflow builds once, scans with Trivy, boots the image to verify
 # the runtime security model, and only then promotes the verified digest onto the
 # release tags — so every published image passed those gates and traces back to a
 # commit. A push from here would skip all of them.
@@ -15,9 +15,8 @@
 #     docker run --rm laravel-php:8.5-local
 set -euo pipefail
 
-# Derived from the branch: this repo keeps one branch per PHP version and the
-# version is the tag.
-IMAGE_TAG="$(git rev-parse --abbrev-ref HEAD)"
+# The PHP version the Dockerfile builds, the same tag CI publishes.
+IMAGE_TAG="$(.github/scripts/image-version.sh)"
 
 # No registry namespace, so the result cannot be pushed to Docker Hub by accident.
 IMAGE="laravel-php:${IMAGE_TAG}-local"

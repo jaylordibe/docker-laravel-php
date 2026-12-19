@@ -1,7 +1,15 @@
 # DOCKER + NGINX + LARAVEL + PHP 8.5
 
 Base image for Laravel APIs: Ubuntu 24.04 + nginx + PHP-FPM + Horizon under supervisord.
-Published as `jaylordibe/laravel-php:<php-version>`, one branch per PHP version.
+Published as `jaylordibe/laravel-php:<php-version>`.
+
+| Branch | Image tags | How it is published |
+|---|---|---|
+| `main` | `8.5`, `8.5-YYYYMMDD` | CI: on every merge to `main`, and weekly |
+| [`8.4`](../../tree/8.4), [`8.3`](../../tree/8.3), [`8.0`](../../tree/8.0) | `8.4`, `8.3`, `8.0` | Frozen; manual builds, not rebuilt automatically |
+
+`main` is the current PHP version. When the next one starts, the current line is branched
+off `main` as a frozen version branch (see [PHP upgrade checklist](#php-upgrade-checklist)).
 
 ## Running it
 
@@ -111,24 +119,22 @@ downstream application, even though nothing in the application changed.
 
 Rebuild cadence, not the Dockerfile, is the control:
 
-- `.github/workflows/build.yml` builds, scans and publishes on every push to a version branch.
-- `.github/workflows/scheduled-rebuild.yml`, on `main`, re-runs it weekly for each version branch it lists, calling that branch's `build.yml` by reference; that file is the authoritative list of supported branches. A branch joins once it carries the same entrypoint contract and CI scripts; adding one also means adding it to `main`'s `dependabot.yml` and to the `docker-hub` environment's deployment branches (below).
+- `.github/workflows/build.yml` builds, scans and publishes on every merge to `main`, and
+  rebuilds `main` every Monday (GitHub runs `schedule` only from the default branch).
+- A frozen version branch that carries `build.yml` publishes its own version when it is
+  pushed, and only when the branch is named for the version its Dockerfile builds.
 
-Three things are required for this to actually work, all in the repository settings:
+Two things are required for this to actually work, both in the repository settings:
 
 1. **A `docker-hub` environment** holding `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` as
    *environment* secrets (not repository secrets, which every job could read), with its
-   deployment branches restricted to exactly `main` and the supported version branches
-   — not a `8.*` wildcard, which any new branch would match. Only the `promote`
+   deployment branches restricted to exactly `main` and any frozen version branch you
+   still publish — not a `8.*` wildcard, which any new branch would match. Only the `promote`
    job runs in it. Use a CI-only Docker Hub access token for it, and rotate any token
    that was previously stored as a repository secret.
    No required reviewer: the weekly rebuild exists to publish OS security updates
    unattended, and a reviewer would hold every one of them until someone approves.
-2. **`main` (the default branch) carries `.github/workflows/scheduled-rebuild.yml` and
-   `.github/dependabot.yml`.** GitHub runs `schedule` triggers, and Dependabot reads its
-   configuration, only from the default branch; both reference the version branches rather
-   than copying their workflows.
-3. **GitHub Packages enabled** for the repository: every build is staged in
+2. **GitHub Packages enabled** for the repository: every build is staged in
    `ghcr.io/<owner>/laravel-php` with the workflow's own `GITHUB_TOKEN`.
 
 Consuming applications must also build with `--pull` (or `pull: true` in
@@ -137,8 +143,8 @@ means a refreshed base never reaches their build or their scan.
 
 ## Rolling back a bad release
 
-Revert the offending commit on the version branch and let CI publish again. That is the
-rollback that holds: the weekly rebuild republishes the branch head onto the version tag.
+Revert the offending commit on `main` and let CI publish again. That is the rollback that
+holds: the weekly rebuild republishes `main`'s head onto the version tag.
 
 To bridge the gap until then, re-point the tag at the last good image **by digest** —
 a dated tag (`8.5-YYYYMMDD`) is re-pushed by a second build on the same day, a digest
@@ -154,12 +160,6 @@ Every publish's digest is in its run's summary and `promote` job log, and the `b
 keeps a **release record** artifact (90 days): index and per-architecture digests, source
 revision, attestations, and the PHP and package versions each architecture actually runs. So
 the last good digest — and what was in it — is always on record.
-
-**The first CI publish is the exception.** Reverting it cannot republish: the workflow it
-reverts to has no `docker-hub` environment and pushes before logging in. If that release
-is bad, re-point by digest as above to the image `8.5` served before it
-(`sha256:62a6b2eb5582de86e4c174375db402bc2e3891dd7dce2c31afc32c570ecdc94a`), disable the
-scheduled rebuild on `main` so it does not overwrite the re-point, and fix forward on `8.5`.
 
 Consumers pinned by digest are untouched either way; a consumer rolls back by reverting
 its own digest bump.
@@ -494,27 +494,29 @@ someone else's file being created in the first place — keep it on for hosts ru
    accepts, in both the CLI and php-fpm. Set it to the new branch's current release. Raise
    it on existing branches when PHP announces a security release, so a stale package source
    fails the build instead of publishing; `verify-image.sh` reads the same line.
-3. On `main`: add a job for the new branch to `.github/workflows/scheduled-rebuild.yml`
-   (it calls that branch's `build.yml` by reference), and an update entry with its
-   `target-branch` to `.github/dependabot.yml`.
+Before changing them on `main`, freeze the current line: push a branch named for it from
+`main` (`git push origin main:refs/heads/8.5`) and add that branch to the `docker-hub`
+environment's deployment branches if it should keep publishing its tag when pushed. Then
+make the two changes on `main`, which publishes the new version tag on merge.
 
-`build.sh` derives its tag from the current branch, so it needs no edit.
+The image tag comes from `PHP_VERSION` (`.github/scripts/image-version.sh`), in CI and in
+`build.sh`, so nothing else needs an edit.
 
     grep -nE '^ *(PHP_VERSION|PHP_MIN_VERSION)=' Dockerfile    # the two values to change
 
 ## Local build
 
 `build.sh` builds for this machine's architecture and loads the result locally as
-`laravel-php:<branch>-local`. It never pushes and never touches git. Like CI it builds with
+`laravel-php:<php-version>-local`. It never pushes and never touches git. Like CI it builds with
 `--pull --no-cache`, so a local rebuild re-runs `apt-get upgrade` and gets the current
 packages instead of a cached layer, and it labels the image with the commit (`-dirty` when the
 working tree has uncommitted changes) and build time. For quick iteration on configuration,
 run `docker build` directly.
 
-**Only CI publishes.** Push the version branch and `build.yml` builds once, stages it in
+**Only CI publishes.** Merge to `main` and `build.yml` builds once, stages it in
 GHCR, scans the Dockerfile and the image with Trivy, boots it to verify the runtime model,
 and only then — in a separate `promote` job, the one place the Docker Hub credential
-exists — copies that exact digest onto `<branch>` and `<branch>-YYYYMMDD`. Nothing reaches
+exists — copies that exact digest onto `<php-version>` and `<php-version>-YYYYMMDD`. Nothing reaches
 Docker Hub without passing those gates, and every published image traces back to a commit.
 
 Run the same checks CI does:
