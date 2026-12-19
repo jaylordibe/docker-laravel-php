@@ -72,3 +72,6 @@ fabric.properties
 
 # Editor Miscellaneous Files
 .idea/
+
+# macOS
+.DS_Store

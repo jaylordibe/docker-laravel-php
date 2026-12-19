@@ -1,0 +1,3 @@
+# SC2016: these scripts deliberately write literal $ — nginx variables, awk fields and
+# `sh -c` bodies that must expand inside the container, not here.
+disable=SC2016

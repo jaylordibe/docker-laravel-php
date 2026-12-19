@@ -1,0 +1,27 @@
+# Trivy ignore file — https://trivy.dev/latest/docs/configuration/filtering/
+# Consumed by the build workflow in .github/workflows/build.yml.
+# Every entry must carry a justification.
+
+# DS-0002 (HIGH): "Specify at least 1 USER command in Dockerfile with a non-root user".
+#
+# Accepted by design for this image, and this is the authoritative record of that
+# decision — downstream repos referencing "the base image" for it should point here.
+#
+# The image runs supervisord as PID 1, which must remain root because it setuids its
+# children. Underneath it:
+#   - nginx      master root (binds :80, a privileged port, so the platform can route
+#                to the container), workers www-data via the `user` directive.
+#   - php-fpm    master root (creates the socket, opens the container's stderr),
+#                workers www-data — pinned explicitly in conf/php/www.conf rather
+#                than inherited from the package default.
+#   - horizon    www-data outright; it runs application code and needs no privilege.
+#
+# So every process that handles a request or executes application code is already
+# unprivileged. Adding `USER www-data` would leave nginx unable to bind :80 and stop
+# supervisord setuid-ing anything, and would break consuming images whose build does
+# `COPY . . && composer install` as root.
+#
+# The genuine fix is a non-privileged listen port, which is a breaking change for
+# every consumer's port mapping and is not worth making unilaterally. Revisit if this
+# image ever gets a major version bump.
+DS-0002

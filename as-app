@@ -1,0 +1,24 @@
+#!/bin/sh
+#
+# Runs a command as the application user — this image's gosu/su-exec.
+#
+#     as-app <command> [args...]
+#
+# The one place the privilege drop is written: entrypoint.sh hands every non-web
+# command to it, and consuming images use it for anything they run as the app
+# (a healthcheck, a one-off artisan step) instead of repeating the flags.
+#
+# `setpriv` (util-linux, already in the image) execs in place, so the command keeps
+# this process's PID — PID 1 when entrypoint.sh calls it — and receives SIGTERM
+# directly. It clears the inheritable capabilities and sets no_new_privs, so no exec
+# (a setuid binary, a file with capabilities) can take the process back up. HOME is
+# set to /var/www — www-data's home in passwd, which is what gosu sets — instead of
+# inheriting root's. Already unprivileged (`--user`): runs as is.
+set -eu
+
+if [ "$(id -u)" = "0" ]; then
+    export HOME=/var/www
+    exec setpriv --reuid=www-data --regid=www-data --init-groups --inh-caps=-all --no-new-privs -- "$@"
+fi
+
+exec "$@"

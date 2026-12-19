@@ -1,0 +1,13 @@
+# Everything here would otherwise be uploaded to the build daemon on every build.
+# Nothing in this list is COPYed by the Dockerfile, so excluding it is free.
+.git
+.gitignore
+.github
+.idea
+.DS_Store
+**/.DS_Store
+tasks
+README.md
+build.sh
+examples
+.shellcheckrc
