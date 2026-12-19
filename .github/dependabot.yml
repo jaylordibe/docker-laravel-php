@@ -7,7 +7,7 @@
 #
 # The Dockerfile's `FROM ubuntu:24.04` is deliberately not pinned or bumped here: the
 # image's update model is rebuilding on the current 24.04 and running
-# `apt-get upgrade` (see README "Rebuild cadence").
+# `apt-get upgrade` (see CONTRIBUTING.md "Rebuild cadence").
 version: 2
 updates:
   - package-ecosystem: github-actions
