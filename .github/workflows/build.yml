@@ -146,7 +146,13 @@ jobs:
           # dispatch from a git TAG, or a version branch whose Dockerfile says
           # another version runs every gate against a local amd64 build and pushes
           # nothing; otherwise a writer could publish unreviewed code onto the tag
-          # every consumer tracks, or a stale branch could overwrite `main`'s tag.
+          # every consumer tracks.
+          #
+          # It does not stop a version branch that builds the SAME version as
+          # `main` (e.g. `8.5` before `main` has moved to 8.6) from publishing that
+          # tag too. What prevents that is the order in README "PHP upgrade
+          # checklist": a frozen branch joins the `docker-hub` environment's
+          # deployment branches only after `main` builds the next version.
           #
           # This prevents ACCIDENTS. It cannot stop someone with write access, who
           # can change this file on their own branch; the `promote` job's

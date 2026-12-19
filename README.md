@@ -494,10 +494,14 @@ someone else's file being created in the first place — keep it on for hosts ru
    accepts, in both the CLI and php-fpm. Set it to the new branch's current release. Raise
    it on existing branches when PHP announces a security release, so a stale package source
    fails the build instead of publishing; `verify-image.sh` reads the same line.
-Before changing them on `main`, freeze the current line: push a branch named for it from
-`main` (`git push origin main:refs/heads/8.5`) and add that branch to the `docker-hub`
-environment's deployment branches if it should keep publishing its tag when pushed. Then
-make the two changes on `main`, which publishes the new version tag on merge.
+In this order, so two branches never publish the same tag:
+
+1. Freeze the current line: push a branch named for it from `main`
+   (`git push origin main:refs/heads/8.5`). It cannot publish yet: it is not in the
+   `docker-hub` environment's deployment branches.
+2. Make the two changes on `main` and merge; that publishes the new version tag.
+3. Only then, if the frozen line should keep publishing its tag when pushed, add its
+   branch to the `docker-hub` environment's deployment branches.
 
 The image tag comes from `PHP_VERSION` (`.github/scripts/image-version.sh`), in CI and in
 `build.sh`, so nothing else needs an edit.
