@@ -215,11 +215,27 @@ check_fpm_pool() {
     # The whole php-fpm configuration — including any pool file a deployment mounted
     # over or beside www.conf — must parse, for the same reason as nginx -t above.
     local output
-    if ! output="$("php-fpm${PHP_VERSION}" -t 2>&1)"; then
+    if ! output="$(php-fpm -t 2>&1)"; then
         log "FATAL: php-fpm rejected its configuration:"
         printf '%s\n' "$output" >&2
         exit 1
     fi
+}
+
+# --- PHP configuration paths ----------------------------------------------------
+# PHP here is the official image's build, which reads $PHP_INI_DIR (php.ini,
+# php-cli.ini, conf.d/) and /usr/local/etc/php-fpm.d/ — not the Debian/Ubuntu
+# package layout under /etc/php/<version>/, which this image used before. A file a
+# deployment mounts or a child image copies there would be silently ignored, and a
+# pool size or memory limit quietly not applied is worse than not starting, so
+# any file there stops the container with the path to use instead. Nothing in the
+# image creates /etc/php, so ANY file under it (php.ini, php-fpm.conf, conf.d/,
+# pool.d/) was put there for a PHP that no longer reads it.
+check_retired_php_paths() {
+    local file
+    file="$(find /etc/php -mindepth 1 ! -type d -print -quit 2>/dev/null || true)"
+    [ -z "$file" ] \
+        || fatal "${file} is not read by this image's PHP. Put ini settings in ${PHP_INI_DIR}/conf.d/ and php-fpm pool settings in /usr/local/etc/php-fpm.d/ (README \"PHP configuration\")."
 }
 
 # supervisord reads HORIZON_ENABLED through `autostart=%(ENV_HORIZON_ENABLED)s`. Its
@@ -249,6 +265,8 @@ if [ "$#" -eq 0 ]; then
     log "FATAL: no command to run. A child image that sets ENTRYPOINT must also set CMD."
     exit 1
 fi
+
+check_retired_php_paths
 
 # The web stack keeps root (supervisord); every other command drops to www-data.
 case "$1" in supervisord|/usr/bin/supervisord) WEB_STACK=true ;; *) WEB_STACK=false ;; esac
